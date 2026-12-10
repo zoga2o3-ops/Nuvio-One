@@ -728,7 +728,17 @@ private fun LiveTvGuideScreenBody(
             for (attempt in 0 until 4) {
                 repeat(3) { androidx.compose.runtime.withFrameNanos { } }
                 if (fullscreenComing || fullscreen) break
-                if (runCatching { groupsFocus.requestFocus() }.isSuccess) break
+                // Search results: the selected group is Search, which is not a tile in the list
+                // below (groupsFocus is only attached to the selected tile, so it is attached
+                // nowhere then and Left from the channels could never reach the groups). The
+                // Search button above the list is the selected group in that case.
+                val landed = if (ui.selectedGroupId == ChannelGroup.SEARCH) {
+                    runCatching { groupSearchFocus.requestFocus() }.isSuccess ||
+                        runCatching { groupsFocus.requestFocus() }.isSuccess
+                } else {
+                    runCatching { groupsFocus.requestFocus() }.isSuccess
+                }
+                if (landed) break
                 runCatching { groupsListState.scrollToItem((idx - 3).coerceAtLeast(0)) }
             }
         }
@@ -2954,7 +2964,7 @@ private fun GuideHeader(
                             Spacer(Modifier.width(10.dp))
                         }
                         val label = buildString {
-                            if (settings.showChannelNumbers) append("${channel.number}  ")
+                            if (settings.showChannelNumbers && channel.number > 0) append("${channel.number}  ")
                             append(channelName)
                             playlistName?.let { append("  ·  $it") }
                         }
@@ -3184,7 +3194,9 @@ private fun GuideRow(
         ) {
             if (settings.showChannelNumbers) {
                 LiveText(
-                    channel.number.toString(),
+                    // 0 = no number assigned (a channel found by searching an add-on's catalog):
+                    // shown blank rather than as a wrong channel number.
+                    if (channel.number > 0) channel.number.toString() else "",
                     // Wide enough for this list's longest number, right-aligned so every number
                     // sits the same short distance from the logo regardless of digit count
                     // (previously left-aligned, which pushed short numbers like "7" away from
@@ -3776,7 +3788,11 @@ private fun GroupColumn(
         // Search sits above the groups (it opens Nuvio's search), in the row beside the timeline.
         groups.firstOrNull { it.id == ChannelGroup.SEARCH }?.let { searchGroup ->
             GroupSearchButton(
-                modifier = Modifier.padding(bottom = 4.dp).then(if (searchFocusRequester != null) Modifier.focusRequester(searchFocusRequester) else Modifier),
+                modifier = Modifier.padding(bottom = 4.dp)
+                    .then(if (searchFocusRequester != null) Modifier.focusRequester(searchFocusRequester) else Modifier)
+                    // When Search is the selected group it is the tile groupsFocus lands on
+                    // (the list below has no Search tile to attach it to).
+                    .then(if (selectedId == ChannelGroup.SEARCH && !reorderMode && hiddenPending == null) Modifier.focusRequester(focusRequester) else Modifier),
                 onFocusChange = { searchFocused = it },
                 onClick = { onSelect(searchGroup) }
             )
@@ -4123,7 +4139,7 @@ private fun ChannelContextMenu(
     // The Calendar's bell: follow this show, or put this movie's airing on the Calendar.
     val bell = if (generated) null else com.nuvio.tv.livetv.calendar.rememberLiveBell(program ?: streamProgram, ch)
     LiveDialog(onDismiss = onDismiss, width = 460.dp) {
-        LiveText("${ch.number}  $channelName", size = 20.sp, weight = FontWeight.Bold)
+        LiveText(if (ch.number > 0) "${ch.number}  $channelName" else channelName, size = 20.sp, weight = FontWeight.Bold)
         LiveText(ch.group, color = NuvioTheme.colors.TextSecondary, size = 13.sp)
         Spacer(Modifier.height(14.dp))
         LazyColumn(verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -4857,7 +4873,7 @@ private fun ProgramInfoDialog(
         Spacer(Modifier.height(6.dp))
         if (block != null) {
             val meta = listOfNotNull(
-                "${target.channel.number}  $channelName",
+                if (target.channel.number > 0) "${target.channel.number}  $channelName" else channelName,
                 rememberGuideDayLabels().dayClock(block.startMs, now, use24h) + " – " + formatClock(block.stopMs, use24h),
                 p?.episode?.takeIf { showEpisode }, p?.category, schedule?.let { channelNameScheduleLabel(it) }
             ).joinToString("  ·  ")

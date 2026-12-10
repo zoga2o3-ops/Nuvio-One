@@ -20,6 +20,7 @@ import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.job
@@ -123,6 +124,7 @@ class LiveTvViewModel @Inject constructor(
     val scheduler: com.nuvio.tv.livetv.record.LiveTvRecordingScheduler,
     private val guideProbeProvider: javax.inject.Provider<com.nuvio.tv.livetv.sports.SportsProbeHost>,
     sportsRepository: com.nuvio.tv.livetv.sports.SportsRepository,
+    private val addonRepository: com.nuvio.tv.domain.repository.AddonRepository,
     private val hooks: com.nuvio.tv.livetv.player.LiveTvPlayerHooks
 ) : ViewModel(), com.nuvio.tv.livetv.player.LiveTvPlayerHooks.Owner {
 
@@ -185,6 +187,10 @@ class LiveTvViewModel @Inject constructor(
     val now: StateFlow<Long> = _now
 
     private val searchQuery = MutableStateFlow("")
+
+    /** Channels the current search found in installed add-ons' catalogs (not imported lists). */
+    private val addonSearchChannels = MutableStateFlow<List<LiveChannel>>(emptyList())
+    private var addonSearchJob: Job? = null
 
     /**
      * Guide Time Offset: each channel's listings as last moved, by the original list. Declared
@@ -298,15 +304,24 @@ class LiveTvViewModel @Inject constructor(
         session.currentGroupId,
         searchQuery,
         combine(hasSources, com.nuvio.tv.livetv.parental.ParentalControls.unlocked) { h, _ -> h },
-        stationIndex
-    ) { (channels, user, s), groupIdRaw, query, hasSrc, stations ->
+        combine(stationIndex, addonSearchChannels) { stations, addonFound -> stations to addonFound }
+    ) { (channels, user, s), groupIdRaw, query, hasSrc, (stations, addonFound) ->
         // Search is wide: every imported playlist's channels (add-on lists included), whatever
         // the guide's language/listings filters currently hide from the guide itself.
-        buildUi(
+        val built = buildUi(
             if (query.isBlank()) channels else displayChannels.value,
             user, s, groupIdRaw, query, hasSrc,
             stations = stations.takeIf { s.groupDuplicateChannels }
         )
+        if (query.isBlank() || addonFound.isEmpty()) built else {
+            // Add-on catalog matches that were never pulled into Live TV (or whose list download
+            // missed them): appended to the results with the same visibility rules as imported
+            // channels, and never duplicating a copy already showing.
+            val extra = liveTvChannelVisibility(addonFound, user, s).visible
+                .filter { c -> built.channels.none { it.key == c.key } }
+            if (extra.isEmpty()) built
+            else built.copy(channels = built.channels + extra, ungroupedChannels = built.ungroupedChannels + extra)
+        }
     }.flowOn(Dispatchers.Default).stateIn(viewModelScope, SharingStarted.Eagerly, LiveTvUiState())
 
     /** Channels by backup name (see [backupName]), worked out once for the whole app; null until then. */
@@ -443,14 +458,66 @@ class LiveTvViewModel @Inject constructor(
         if (previous != null && previous != ChannelGroup.SEARCH) searchReturnGroup = previous
         searchQuery.value = q
         session.currentGroupId.value = ChannelGroup.SEARCH
+        startAddonSearch(q)
     }
 
     /** Back from search results: the group you were in before searching (or the first group). */
     fun leaveSearch() {
+        addonSearchJob?.cancel()
+        addonSearchJob = null
+        addonSearchChannels.value = emptyList()
         searchQuery.value = ""
         val back = searchReturnGroup?.takeIf { id -> uiState.value.groups.any { it.id == id } }
         session.currentGroupId.value = back ?: uiState.value.defaultGroupId
         searchReturnGroup = null
+    }
+
+    /**
+     * Wide search, wide*er*: also ask the installed add-ons' channel catalogs directly, so a
+     * channel that exists there (Home/Nuvio search show it) but was never pulled into Live TV —
+     * or was missed by its list download — still shows in Live TV search and plays from there.
+     * Already-imported copies are excluded by their add-on channel identity.
+     */
+    private fun startAddonSearch(q: String) {
+        addonSearchJob?.cancel()
+        addonSearchChannels.value = emptyList()
+        val query = q.trim()
+        if (query.length < 2) {
+            addonSearchJob = null
+            return
+        }
+        addonSearchJob = viewModelScope.launch {
+            delay(250)
+            try {
+                var addons = runCatching { addonRepository.getInstalledAddons().first() }
+                    .getOrNull().orEmpty()
+                if (addons.none { it.enabled }) {
+                    // The installed list can still be loading on a fresh start; give it a moment.
+                    addons = withTimeoutOrNull(3_000) {
+                        addonRepository.getInstalledAddons().first { it.isNotEmpty() }
+                    }.orEmpty()
+                }
+                if (addons.isEmpty()) return@launch
+                val known = HashSet<String>()
+                displayChannels.value.forEach { ch ->
+                    com.nuvio.tv.livetv.data.AddonChannels.refIdentity(ch.url)?.let { known += it }
+                    ch.addon?.let {
+                        known += com.nuvio.tv.livetv.data.AddonChannels.refIdentity(
+                            it.addonBaseUrl, it.channelType, it.channelId
+                        )
+                    }
+                }
+                withTimeoutOrNull(120_000) {
+                    com.nuvio.tv.livetv.data.AddonChannels.searchCatalogChannels(addons, query, known) { found ->
+                        addonSearchChannels.value = found
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                android.util.Log.w("AddonSearch", "catalog search failed", e)
+            }
+        }
     }
 
     /**

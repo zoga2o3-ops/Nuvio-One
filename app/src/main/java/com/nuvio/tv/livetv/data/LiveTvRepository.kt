@@ -4169,6 +4169,8 @@ class LiveTvRepository @Inject constructor(
                         if (!snap.renameTo(target)) { snap.copyTo(target, overwrite = true); snap.delete() }
                         LIVE_REPORT.add("Add-on list \"${pl.name}\": $count channels in so far")
                         queueSnapshotRebuild(pl.id)
+                    }.onFailure { failure ->
+                        Log.w(TAG, "Add-on list snapshot for ${pl.name} failed at $count channels", failure)
                     }
                 }
             }

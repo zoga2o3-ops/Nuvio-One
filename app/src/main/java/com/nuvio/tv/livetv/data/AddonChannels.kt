@@ -3,6 +3,7 @@ package com.nuvio.tv.livetv.data
 import android.util.Base64
 import com.nuvio.tv.domain.model.Addon
 import com.nuvio.tv.domain.model.CatalogDescriptor
+import com.nuvio.tv.domain.model.supportsExtra
 import com.nuvio.tv.livetv.model.LiveChannel
 import com.nuvio.tv.livetv.model.LiveTvLoadReport
 import com.nuvio.tv.livetv.model.PlaylistSource
@@ -52,6 +53,15 @@ object AddonChannels {
      * for low-memory TVs (PenguPlay: ~11,700 channels with a guide).
      */
     private const val GUIDE_PAGE_LIMIT = 1000
+    /** Pages of a catalog's own search read for one Live TV search. */
+    private const val SEARCH_PAGES = 3
+    /** Pages read through a catalog with no search of its own when looking for one channel. */
+    private const val SEARCH_BROWSE_PAGES = 30
+    /** Pages per group, and in total, when a catalog needs a group (genre) before it answers. */
+    private const val SEARCH_GENRE_PAGES = 8
+    private const val SEARCH_GENRE_TOTAL_PAGES = 60
+    /** Matches kept from one catalog for one search (copies in other lists still show). */
+    private const val SEARCH_MAX_PER_CATALOG = 5
     /**
      * Background requests (lists, guides) to one add-on server per minute. Add-ons on the internet
      * limit how often they're asked (PenguPlay: 15 a minute); this stays under that and leaves room
@@ -206,9 +216,203 @@ object AddonChannels {
         val count = written.get()
         LiveTvLoadReport.add("Add-on list \"${pl.name}\": $count channels in ${order.size} group(s)" +
             (if (failures > 0) ", $failures group(s) couldn't be read" else ""))
+        android.util.Log.i(
+            "AddonChannels",
+            "Add-on list \"${pl.name}\": $count channels in ${order.size} group(s), failures=$failures, genres=${genres.size}, limit=$limit"
+        )
         val guide = hasGuide(manifest, catalog)
         if (guide) LiveTvLoadReport.add("Add-on list \"${pl.name}\": brings its own guide")
         Downloaded(order, guide)
+    }
+
+    // ------------------------------------------------------------------ searching catalogs
+
+    /**
+     * Channels matching [query] in the installed add-ons' channel lists, whether or not the list
+     * was pulled into Live TV as a playlist: a list that was never imported, or whose download
+     * missed a group, still answers here. A catalog with a "search" of its own is asked with it
+     * (the same way Nuvio's search finds its posters); otherwise its pages are read and channel
+     * names matched. The channels carry the same [ref] links as imported ones, so they play the
+     * same way; [knownIdentities] (see [refIdentity]) drops copies already in the guide.
+     * [onPart] gets what has been found so far after each list answers.
+     */
+    suspend fun searchCatalogChannels(
+        addons: List<Addon>,
+        query: String,
+        knownIdentities: Set<String> = emptySet(),
+        onPart: (List<LiveChannel>) -> Unit = {}
+    ): List<LiveChannel> = withContext(Dispatchers.IO) {
+        val q = query.trim()
+        if (q.length < 2) return@withContext emptyList()
+        val choices = addons.filter { it.enabled }.flatMap { a ->
+            a.catalogs.filter { isSearchableChannelList(it) }.map { ListChoice(a, it) }
+        }
+        if (choices.isEmpty()) return@withContext emptyList()
+        val found = ConcurrentHashMap<String, LiveChannel>()
+        val gate = Semaphore(PARALLEL)
+        coroutineScope {
+            choices.map { choice ->
+                async {
+                    gate.withPermit {
+                        try {
+                            searchOneCatalog(choice, q, found, knownIdentities)
+                        } catch (e: kotlinx.coroutines.CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            android.util.Log.w(
+                                "AddonSearch",
+                                "\"$q\" in ${choice.addon.displayName}/${choice.catalog.name} failed (${reason(e)})"
+                            )
+                        }
+                        onPart(found.values.toList())
+                    }
+                }
+            }.awaitAll()
+        }
+        found.values.toList()
+    }
+
+    /** A channel list that can be asked for a search term (only search/genre/skip may be required). */
+    private fun isSearchableChannelList(c: CatalogDescriptor): Boolean {
+        if (c.apiType.lowercase(Locale.ROOT) !in TYPES) return false
+        if (c.extra.any {
+                it.isRequired && !it.name.equals("genre", true) && !it.name.equals("skip", true) &&
+                    !it.name.equals("search", true)
+            }) return false
+        val t = (c.id + " " + c.name).lowercase(Locale.ROOT)
+        return NOT_CHANNELS.none { t.contains(it) }
+    }
+
+    private suspend fun searchOneCatalog(
+        choice: ListChoice,
+        q: String,
+        found: ConcurrentHashMap<String, LiveChannel>,
+        known: Set<String>
+    ): Int {
+        val addon = choice.addon
+        val catalog = choice.catalog
+        val base = addon.baseUrl
+        val sourceId = addonListId(base, catalog.id, catalog.apiType)
+        val listName = cleanName(catalog.name).ifBlank { catalog.id }
+        val tokens = q.lowercase(Locale.ROOT)
+            .split(Regex("[^\\p{L}\\p{Nd}]+")).filter { it.length >= 3 }.distinct()
+        var added = 0
+        var pages = 0
+
+        fun offer(m: Meta, genreHint: String?, loose: Boolean = false) {
+            if (added >= SEARCH_MAX_PER_CATALOG) return
+            val nameHit = m.name.contains(q, ignoreCase = true) ||
+                (loose && tokens.isNotEmpty() && tokens.all { m.name.contains(it, ignoreCase = true) })
+            if (!nameHit) return
+            val identity = refIdentity(base, m.type.ifBlank { catalog.apiType }, m.id)
+            if (identity in known || found.containsKey(identity)) return
+            val groupTitle = genreHint?.ifBlank { null } ?: m.genre?.ifBlank { null } ?: listName
+            found[identity] = LiveChannel(
+                key = "$sourceId|addonsearch|${m.id}",
+                sourceId = sourceId,
+                sourceName = "${addon.displayName} · ${catalog.name}",
+                name = m.name,
+                tvgId = m.id,
+                tvgName = m.name,
+                logo = m.logo,
+                groupId = "$sourceId::$groupTitle",
+                group = groupTitle,
+                number = 0,
+                url = ref(base, m.type.ifBlank { catalog.apiType }, m.id)
+            )
+            added++
+        }
+
+        suspend fun page(extra: List<Pair<String, String>>): List<Meta>? {
+            pages++
+            return try {
+                metasOf(fetch(catalogUrl(base, catalog.apiType, catalog.id, extra), background = false))
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                android.util.Log.w("AddonSearch", "${addon.displayName}/${catalog.name}: page failed (${reason(e)})")
+                null
+            }
+        }
+
+        fun pageExtra(term: String?, genre: String?, skip: Int, useLimit: Boolean): List<Pair<String, String>> =
+            buildList {
+                genre?.let { add("genre" to it) }
+                term?.let { add("search" to it) }
+                if (skip > 0 || useLimit) add("skip" to skip.toString())
+                if (useLimit) add("limit" to PAGE_LIMIT.toString())
+            }
+
+        /** Pages of one asking (a search term and/or a group) until it runs out or repeats. */
+        suspend fun browse(genre: String?, term: String?, maxPages: Int, loose: Boolean = false) {
+            var skip = 0
+            // Per asking: a later asking (the loose-token retry, another group) may match a
+            // channel this one passed over; [offer] itself never adds the same channel twice.
+            val seenHere = HashSet<String>()
+            for (p in 0 until maxPages) {
+                if (added >= SEARCH_MAX_PER_CATALOG) return
+                val metas = page(pageExtra(term, genre, skip, catalog.supportsExtra("limit"))) ?: return
+                if (metas.isEmpty()) return
+                var fresh = 0
+                for (m in metas) {
+                    if (seenHere.add(m.id)) {
+                        fresh++
+                        offer(m, genre, loose)
+                    }
+                }
+                if (fresh == 0 || !catalog.supportsExtra("skip")) return
+                skip += metas.size
+            }
+        }
+
+        val mode: String
+        if (catalog.supportsExtra("search")) {
+            mode = "search"
+            browse(null, q, SEARCH_PAGES)
+            if (added == 0 && tokens.size > 1) {
+                // The add-on's search didn't take the full words: ask with the longest one and
+                // keep only channels whose name holds every word of the search.
+                browse(null, tokens.maxByOrNull { it.length } ?: q, 1, loose = true)
+            }
+        } else {
+            val genreExtra = catalog.extra.firstOrNull { it.name.equals("genre", true) }
+            val genreRequired = genreExtra?.isRequired == true ||
+                catalog.extraRequired.any { it.equals("genre", true) }
+            val options = genreExtra?.options.orEmpty()
+                .map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+            if (!genreRequired || options.isEmpty()) {
+                mode = "browse"
+                browse(null, null, SEARCH_BROWSE_PAGES)
+            } else {
+                mode = "genre"
+                var budget = SEARCH_GENRE_TOTAL_PAGES
+                for (genre in options) {
+                    if (budget <= 0 || added >= SEARCH_MAX_PER_CATALOG) break
+                    val before = pages
+                    browse(genre, null, SEARCH_GENRE_PAGES)
+                    budget -= pages - before
+                }
+            }
+        }
+        android.util.Log.i(
+            "AddonSearch",
+            "\"$q\" in ${addon.displayName}/${catalog.name}: $added matched in $pages page(s) ($mode)"
+        )
+        return added
+    }
+
+    private fun metaOf(m: JSONObject): Meta? {
+        val id = m.optString("id").trim().ifBlank { return null }
+        val name = m.optString("name").trim().ifBlank { return null }
+        val logo = m.optString("logo").ifBlank { m.optString("poster") }.trim()
+            .takeIf { it.startsWith("http://") || it.startsWith("https://") }
+        val ownGenre = m.optJSONArray("genres")?.optString(0)?.trim()?.ifBlank { null }
+        return Meta(id, m.optString("type").trim(), name, logo, ownGenre)
+    }
+
+    private fun metasOf(json: JSONObject): List<Meta> {
+        val arr = json.optJSONArray("metas") ?: json.optJSONArray("metasDetailed") ?: JSONArray()
+        return (0 until arr.length()).mapNotNull { arr.optJSONObject(it)?.let(::metaOf) }
     }
 
     private data class Meta(val id: String, val type: String, val name: String, val logo: String?, val genre: String?)
@@ -254,6 +458,10 @@ object AddonChannels {
                 // A later page that fails (some add-ons don't do pages and hang or error on
                 // "skip"): keep the channels already read instead of losing the whole list.
                 LiveTvLoadReport.add("Add-on list \"${pl.name}\"${genre?.let { " ($it)" } ?: ""}: page ${page + 1} couldn't be read (${reason(e)}); kept the ${list.size} channels read before it")
+                android.util.Log.w(
+                    "AddonChannels",
+                    "Add-on list \"${pl.name}\"${genre?.let { " ($it)" } ?: ""}: page ${page + 1} failed (${reason(e)}), kept ${list.size}"
+                )
                 break
             }
             val metas = json.optJSONArray("metas") ?: json.optJSONArray("metasDetailed") ?: JSONArray()
@@ -476,6 +684,14 @@ object AddonChannels {
         val o = JSONObject(String(Base64.decode(url.removePrefix(PREFIX), Base64.NO_WRAP or Base64.URL_SAFE), Charsets.UTF_8))
         Ref(o.getString("b"), o.getString("t"), o.getString("i"))
     }.getOrNull()
+
+    /** The add-on channel a [ref] link names, without the link itself: base, type and channel id. */
+    fun refIdentity(url: String?): String? = decode(url ?: return null)?.let { refIdentity(it.base, it.type, it.id) }
+
+    fun refIdentity(base: String, type: String, id: String): String {
+        val (path, query) = split(base)
+        return "$path$query|${type.trim().lowercase(Locale.ROOT)}|$id"
+    }
 
     private class Cached(val at: Long, val links: List<Link>)
     private val cache = ConcurrentHashMap<String, Cached>()
