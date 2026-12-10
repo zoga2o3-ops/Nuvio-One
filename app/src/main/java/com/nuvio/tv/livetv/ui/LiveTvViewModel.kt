@@ -300,7 +300,13 @@ class LiveTvViewModel @Inject constructor(
         combine(hasSources, com.nuvio.tv.livetv.parental.ParentalControls.unlocked) { h, _ -> h },
         stationIndex
     ) { (channels, user, s), groupIdRaw, query, hasSrc, stations ->
-        buildUi(channels, user, s, groupIdRaw, query, hasSrc, stations = stations.takeIf { s.groupDuplicateChannels })
+        // Search is wide: every imported playlist's channels (add-on lists included), whatever
+        // the guide's language/listings filters currently hide from the guide itself.
+        buildUi(
+            if (query.isBlank()) channels else displayChannels.value,
+            user, s, groupIdRaw, query, hasSrc,
+            stations = stations.takeIf { s.groupDuplicateChannels }
+        )
     }.flowOn(Dispatchers.Default).stateIn(viewModelScope, SharingStarted.Eagerly, LiveTvUiState())
 
     /** Channels by backup name (see [backupName]), worked out once for the whole app; null until then. */
@@ -2164,7 +2170,8 @@ internal fun buildUi(
         else -> ordered(groupId, groupChannels(groupId)).distinctBy { it.key }
     }
     val selectedRows = stations?.rows(rawList)
-    val guideList = selectedRows?.channels ?: rawList
+    // Search shows every copy (stations would collapse duplicates to one representative).
+    val guideList = if (groupId == ChannelGroup.SEARCH) rawList else selectedRows?.channels ?: rawList
     val allRows = if (rawList === sortedVisible) selectedRows else stations?.rows(sortedVisible)
     // TiviMate's number override: 1, 2, 3… in the order the group shows them.
     val list = if (s.sequentialNumbers && groupId != ChannelGroup.SEARCH) {

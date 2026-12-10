@@ -467,7 +467,7 @@ object AddonChannels {
 
     private data class Ref(val base: String, val type: String, val id: String)
 
-    private fun ref(base: String, type: String, id: String): String {
+    fun ref(base: String, type: String, id: String): String {
         val json = JSONObject().put("b", base).put("t", type).put("i", id).toString()
         return PREFIX + Base64.encodeToString(json.toByteArray(Charsets.UTF_8), Base64.NO_WRAP or Base64.URL_SAFE)
     }
