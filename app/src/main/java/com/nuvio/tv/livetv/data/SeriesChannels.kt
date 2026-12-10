@@ -12,6 +12,8 @@ import com.nuvio.tv.domain.repository.StreamRepository
 import com.nuvio.tv.livetv.model.LiveChannel
 import com.nuvio.tv.livetv.model.PlaylistSource
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
@@ -304,6 +306,16 @@ object SeriesChannels {
             Log.w("SeriesChannels", "decode failed for ${channel.name}: url=${channel.url.take(64)} len=${channel.url.length}")
             throw SeriesLinkException("This channel's series details are damaged. Update the playlist in Live TV settings.")
         }
+        return coroutineScope {
+        // Subtitle add-ons are asked in parallel with the stream search (they can be slow):
+        // awaited below only when the chosen stream carries none itself.
+        val subsDeferred = subtitleRepository?.let { repo ->
+            async {
+                runCatching {
+                    withTimeoutOrNull(30_000L) { repo.getSubtitles(ref.type, ref.seriesId, episode.videoId) }
+                }.getOrNull().orEmpty()
+            }
+        }
         val groups = streamGroups(streamRepository, ref.type, episode)
         val links = playableLinks(groups, episode, attempt.coerceAtLeast(0), debridResolver, preferSubtitled)
         Log.i(
@@ -322,19 +334,18 @@ object SeriesChannels {
         val chosen = links[attempt.coerceAtLeast(0) % links.size]
         // The stream itself carries no subtitles: ask the user's subtitle add-ons for this
         // episode's, so the Subtitles menu has them wherever an add-on offers them.
-        if (chosen.subtitles.isEmpty() && subtitleRepository != null) {
-            val fetched = runCatching {
-                withTimeoutOrNull(15_000L) {
-                    subtitleRepository.getSubtitles(ref.type, ref.seriesId, episode.videoId)
-                }
-            }.getOrNull().orEmpty()
+        val finalLink = if (chosen.subtitles.isEmpty() && subsDeferred != null) {
+            val fetched = subsDeferred.await()
             if (fetched.isNotEmpty()) {
                 Log.i("SeriesChannels", "pick ${channel.name} ${episode.videoId}: loaded ${fetched.size} subtitle(s) from add-ons")
-                return chosen.copy(subtitles = fetched)
+                chosen.copy(subtitles = fetched)
+            } else {
+                Log.i("SeriesChannels", "pick ${channel.name} ${episode.videoId}: no subtitles from any add-on")
+                chosen
             }
-            Log.i("SeriesChannels", "pick ${channel.name} ${episode.videoId}: no subtitles from any add-on")
+        } else chosen
+        finalLink
         }
-        return chosen
     }
 
     suspend fun playableLinks(
