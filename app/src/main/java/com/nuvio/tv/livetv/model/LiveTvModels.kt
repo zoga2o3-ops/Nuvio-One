@@ -574,6 +574,8 @@ data class LiveTvSettings(
     val hideStrayEntries: Boolean = true,
     /** Catch-up replays saved to the device while they play, for instant skipping. */
     val catchupCache: Boolean = true,
+    /** Custom 24/7 series channels: prefer streams that carry subtitles, and load subtitles from add-ons when they don't. */
+    val preferSubtitledSources: Boolean = true,
     val channelSort: ChannelSort = ChannelSort.PLAYLIST,
     /** Fill the focused cell with the accent color instead of outlining it. */
     val solidHighlight: Boolean = false,

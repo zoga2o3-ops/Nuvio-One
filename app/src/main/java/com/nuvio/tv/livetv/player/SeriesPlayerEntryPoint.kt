@@ -5,6 +5,7 @@ import com.nuvio.tv.data.local.PlayerSettingsDataStore
 import com.nuvio.tv.data.repository.SkipIntroRepository
 import com.nuvio.tv.domain.repository.MetaRepository
 import com.nuvio.tv.domain.repository.StreamRepository
+import com.nuvio.tv.domain.repository.SubtitleRepository
 import dagger.hilt.EntryPoint
 import dagger.hilt.InstallIn
 import dagger.hilt.components.SingletonComponent
@@ -18,4 +19,5 @@ interface SeriesPlayerEntryPoint {
     fun skipIntroRepository(): SkipIntroRepository
     fun playerSettingsDataStore(): PlayerSettingsDataStore
     fun metaRepository(): MetaRepository
+    fun subtitleRepository(): SubtitleRepository
 }

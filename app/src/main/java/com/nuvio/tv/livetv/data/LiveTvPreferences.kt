@@ -112,6 +112,7 @@ class LiveTvPreferences @Inject constructor(
         val autoBackupChannel = booleanPreferencesKey("auto_backup_channel")
         val hideStrayEntries = booleanPreferencesKey("hide_stray_entries")
         val catchupCache = booleanPreferencesKey("catchup_cache")
+        val preferSubtitledSources = booleanPreferencesKey("prefer_subtitled_sources")
         val channelSort = stringPreferencesKey("channel_sort")
         val solidHighlight = booleanPreferencesKey("solid_highlight")
         val showInSearch = booleanPreferencesKey("show_in_search")
@@ -684,6 +685,7 @@ class LiveTvPreferences @Inject constructor(
             autoBackupChannel = p[Keys.autoBackupChannel] ?: d.autoBackupChannel,
             hideStrayEntries = p[Keys.hideStrayEntries] ?: d.hideStrayEntries,
             catchupCache = p[Keys.catchupCache] ?: d.catchupCache,
+            preferSubtitledSources = p[Keys.preferSubtitledSources] ?: d.preferSubtitledSources,
             channelSort = p[Keys.channelSort]?.let { runCatching { ChannelSort.valueOf(it) }.getOrNull() } ?: d.channelSort,
             solidHighlight = p[Keys.solidHighlight] ?: d.solidHighlight,
             showInSearch = p[Keys.showInSearch] ?: d.showInSearch,
@@ -1127,6 +1129,7 @@ class LiveTvPreferences @Inject constructor(
         p[Keys.autoBackupChannel] = s.autoBackupChannel
         p[Keys.hideStrayEntries] = s.hideStrayEntries
         p[Keys.catchupCache] = s.catchupCache
+        p[Keys.preferSubtitledSources] = s.preferSubtitledSources
         p[Keys.channelSort] = s.channelSort.name
         p[Keys.solidHighlight] = s.solidHighlight
         p[Keys.showInSearch] = s.showInSearch

@@ -30,6 +30,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import javax.inject.Inject
@@ -135,6 +137,8 @@ class LiveTvPlaybackController @Inject constructor(
     /** The next episode's link, resolved in the background while this one plays (videoId to link). */
     private var preparedNextEpisode: Pair<String, com.nuvio.tv.livetv.data.SeriesChannels.Link>? = null
     private var seriesPrepareJob: Job? = null
+    /** Series id -> TMDB original language, so the add-on meta's language (often the dub's) can't override it. */
+    private val seriesLanguageCache = java.util.concurrent.ConcurrentHashMap<String, String>()
 
     private val streamRepository: com.nuvio.tv.domain.repository.StreamRepository? by lazy {
         runCatching {
@@ -157,6 +161,22 @@ class LiveTvPlaybackController @Inject constructor(
             dagger.hilt.android.EntryPointAccessors.fromApplication(
                 context.applicationContext, SeriesPlayerEntryPoint::class.java
             ).skipIntroRepository()
+        }.getOrNull()
+    }
+
+    private val subtitleRepository: com.nuvio.tv.domain.repository.SubtitleRepository? by lazy {
+        runCatching {
+            dagger.hilt.android.EntryPointAccessors.fromApplication(
+                context.applicationContext, SeriesPlayerEntryPoint::class.java
+            ).subtitleRepository()
+        }.getOrNull()
+    }
+
+    private val liveTvPreferences: com.nuvio.tv.livetv.data.LiveTvPreferences? by lazy {
+        runCatching {
+            dagger.hilt.android.EntryPointAccessors.fromApplication(
+                context.applicationContext, com.nuvio.tv.livetv.series.SeriesChannelEntryPoint::class.java
+            ).liveTvPreferences()
         }.getOrNull()
     }
 
@@ -1438,14 +1458,31 @@ class LiveTvPlaybackController @Inject constructor(
                     reconnectAttempt == 0 && it.first == resolvedSlot.episode.videoId
                 }
                 preparedNextEpisode = null
+                val preferSubtitled = runCatching {
+                    liveTvPreferences?.settings?.first()?.preferSubtitledSources
+                }.getOrNull() ?: true
+                // The series' original language from TMDB (by IMDb id), asked alongside the pick:
+                // add-on meta language can be the dub's, which must not become the default audio.
+                val seriesIdForLang = com.nuvio.tv.livetv.data.SeriesChannels.decodeRef(channel.url)?.seriesId.orEmpty()
+                val tmdbLangDeferred = scope.async {
+                    if (seriesIdForLang.isBlank()) null
+                    else seriesLanguageCache[seriesIdForLang]
+                        ?: com.nuvio.tv.livetv.data.SeriesChannels.tmdbOriginalLanguage(seriesIdForLang)
+                            ?.also { seriesLanguageCache[seriesIdForLang] = it }
+                }
                 val link = prepared?.second
                     ?: com.nuvio.tv.livetv.data.SeriesChannels.pick(
-                        repo, channel, resolvedSlot.episode, reconnectAttempt, directDebridResolver
+                        repo, channel, resolvedSlot.episode, reconnectAttempt, directDebridResolver,
+                        subtitleRepository = subtitleRepository, preferSubtitled = preferSubtitled
                     )
                 if (generation != stalkerGeneration) return@launch
+                // TMDB's original language wins over the schedule's stored one (add-on meta can
+                // carry the dub's language instead); the stored one is the fallback.
+                val originalLanguage = tmdbLangDeferred.await()
+                    ?: schedule.language.takeIf { it.isNotBlank() }
                 com.nuvio.tv.livetv.model.LiveTvLoadReport.add(
                     "Series channel ${channel.name}: ${resolvedSlot.episode.videoId} at ${resolvedSlot.offsetMs / 60_000} min in" +
-                        " (attempt=$reconnectAttempt, subs=${link.subtitles.size}, audio=${schedule.language.ifBlank { "stream default" }})"
+                        " (attempt=$reconnectAttempt, subs=${link.subtitles.size}, audio=${originalLanguage ?: "stream default"})"
                 )
                 Log.i(
                     TAG,
@@ -1457,7 +1494,7 @@ class LiveTvPlaybackController @Inject constructor(
                     fallback = fallback, fallbacks = fallbacks,
                     previousChannelKey = previousChannelKey, reconnectAttempt = reconnectAttempt,
                     sourceLater = sourceLater, startOffsetMs = resolvedSlot.offsetMs, finite = true,
-                    preferredAudioLanguage = schedule.language.takeIf { it.isNotBlank() },
+                    preferredAudioLanguage = originalLanguage,
                     subtitles = link.subtitles.map { sub ->
                         val path = sub.url.substringBefore('?').lowercase()
                         val mime = when {
@@ -1509,7 +1546,8 @@ class LiveTvPlaybackController @Inject constructor(
                         val nextSlot = schedule.at(resolvedSlot.startsMs + resolvedSlot.episode.durationMs)
                             ?: return@runCatching
                         val nextLink = com.nuvio.tv.livetv.data.SeriesChannels.pick(
-                            repo, channel, nextSlot.episode, 0, directDebridResolver
+                            repo, channel, nextSlot.episode, 0, directDebridResolver,
+                            subtitleRepository = subtitleRepository, preferSubtitled = preferSubtitled
                         )
                         if (generation == stalkerGeneration) {
                             preparedNextEpisode = nextSlot.episode.videoId to nextLink

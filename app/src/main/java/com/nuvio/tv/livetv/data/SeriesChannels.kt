@@ -296,14 +296,16 @@ object SeriesChannels {
         channel: LiveChannel,
         episode: SeriesEpisode,
         attempt: Int = 0,
-        debridResolver: DirectDebridResolver? = null
+        debridResolver: DirectDebridResolver? = null,
+        subtitleRepository: com.nuvio.tv.domain.repository.SubtitleRepository? = null,
+        preferSubtitled: Boolean = true
     ): Link {
         val ref = decodeRef(channel.url) ?: run {
             Log.w("SeriesChannels", "decode failed for ${channel.name}: url=${channel.url.take(64)} len=${channel.url.length}")
             throw SeriesLinkException("This channel's series details are damaged. Update the playlist in Live TV settings.")
         }
         val groups = streamGroups(streamRepository, ref.type, episode)
-        val links = playableLinks(groups, episode, attempt.coerceAtLeast(0), debridResolver)
+        val links = playableLinks(groups, episode, attempt.coerceAtLeast(0), debridResolver, preferSubtitled)
         Log.i(
             "SeriesChannels",
             "pick ${channel.name} ${episode.videoId}: ${links.size} link(s), chosen subs=" +
@@ -316,33 +318,94 @@ object SeriesChannels {
                     "Try again later, or open the series and check its streams play there."
             )
         }
-        return links[attempt.coerceAtLeast(0) % links.size]
+        val chosen = links[attempt.coerceAtLeast(0) % links.size]
+        // The stream itself carries no subtitles: ask the user's subtitle add-ons for this
+        // episode's, so the Subtitles menu has them wherever an add-on offers them.
+        if (chosen.subtitles.isEmpty() && subtitleRepository != null) {
+            val fetched = runCatching {
+                withTimeoutOrNull(15_000L) {
+                    subtitleRepository.getSubtitles(ref.type, ref.seriesId, episode.videoId)
+                }
+            }.getOrNull().orEmpty()
+            if (fetched.isNotEmpty()) {
+                Log.i("SeriesChannels", "pick ${channel.name} ${episode.videoId}: loaded ${fetched.size} subtitle(s) from add-ons")
+                return chosen.copy(subtitles = fetched)
+            }
+            Log.i("SeriesChannels", "pick ${channel.name} ${episode.videoId}: no subtitles from any add-on")
+        }
+        return chosen
     }
 
     suspend fun playableLinks(
         groups: List<AddonStreams>,
         episode: SeriesEpisode,
         attempt: Int,
-        debridResolver: DirectDebridResolver?
+        debridResolver: DirectDebridResolver?,
+        preferSubtitled: Boolean = true
     ): List<Link> {
         val streams = groups.flatMap { it.streams }
         // Streams carrying subtitles first (stable): the Subtitles menu should have something
         // to choose wherever the add-ons offer it, without changing which quality wins otherwise.
-        val links = streams.mapNotNull { it.toLink() }.distinctBy { it.url }
-            .sortedByDescending { it.subtitles.isNotEmpty() }.toMutableList()
-        if (debridResolver == null || links.size > attempt) return links
-        val seen = links.mapTo(HashSet()) { it.url }
+        // (With the preference off, plain order and no subtitle-driven debrid resolving.)
+        val direct = streams.mapNotNull { it.toLink() }.distinctBy { it.url }
+            .let { if (preferSubtitled) it.sortedByDescending { link -> link.subtitles.isNotEmpty() } else it }
+        val needAttempts = direct.size <= attempt
+        val needSubs = preferSubtitled && direct.none { it.subtitles.isNotEmpty() }
+        if (debridResolver == null || (!needAttempts && !needSubs)) return direct
+        // No direct link reaches the requested attempt, or none carries subtitles: resolving a
+        // few debrid candidates can still provide both (full files with embedded tracks), so
+        // they go first when no direct link has subtitles.
+        val seen = direct.mapTo(HashSet()) { it.url }
+        val resolved = mutableListOf<Link>()
         var resolves = 0
         for (stream in streams) {
-            if (links.size > attempt || resolves >= MAX_DEBRID_RESOLVES) break
+            if (resolves >= MAX_DEBRID_RESOLVES) break
+            if (!needAttempts && needSubs && resolves >= 3) break
             if (stream.toLink() != null) continue
             if (!debridResolver.shouldResolveToPlayableStream(stream)) continue
             resolves++
-            val resolved = (debridResolver.resolveToPlayableStream(stream, episode.season, episode.episode)
+            val link = (debridResolver.resolveToPlayableStream(stream, episode.season, episode.episode)
                 as? DirectDebridPlayableResult.Success)?.stream?.let { it.toLink() } ?: continue
-            if (seen.add(resolved.url)) links += resolved
+            if (seen.add(link.url)) {
+                resolved += link
+                Log.i(
+                    "SeriesChannels",
+                    "playableLinks ${episode.videoId}: debrid resolved subs=${link.subtitles.size} host=" +
+                        runCatching { java.net.URL(link.url).host }.getOrNull()
+                )
+                if (needSubs && link.subtitles.isNotEmpty()) break
+            }
         }
-        return links
+        return if (needSubs && resolved.isNotEmpty()) resolved + direct else direct + resolved
+    }
+
+    /** The series' original language from TMDB (by IMDb id), normalized, or null. */
+    suspend fun tmdbOriginalLanguage(seriesId: String): String? {
+        if (!seriesId.startsWith("tt")) return null
+        val apiKey = com.nuvio.tv.BuildConfig.TMDB_API_KEY
+        if (apiKey.isBlank()) return null
+        val json = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            runCatching {
+                val url = java.net.URL(
+                    "https://api.themoviedb.org/3/find/$seriesId?api_key=$apiKey&external_source=imdb_id"
+                )
+                val conn = (url.openConnection() as java.net.HttpURLConnection).apply {
+                    connectTimeout = 6_000
+                    readTimeout = 8_000
+                }
+                try {
+                    if (conn.responseCode !in 200..299) null
+                    else JSONObject(conn.inputStream.use { it.readBytes().toString(Charsets.UTF_8) })
+                } finally {
+                    conn.disconnect()
+                }
+            }.getOrNull()
+        } ?: return null
+        val lang = json.optJSONArray("tv_results")?.optJSONObject(0)?.optString("original_language")
+            ?.takeIf { it.isNotBlank() }
+            ?: json.optJSONArray("movie_results")?.optJSONObject(0)?.optString("original_language")
+                ?.takeIf { it.isNotBlank() }
+        return normalizeLanguage(lang)
     }
 
     private suspend fun streamGroups(

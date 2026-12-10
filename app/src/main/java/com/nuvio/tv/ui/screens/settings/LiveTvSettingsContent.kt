@@ -1429,6 +1429,12 @@ internal fun LiveTvSettingsContent(
                         s.catchupPreferHls,
                         { update { it.copy(catchupPreferHls = !it.catchupPreferHls) } }
                     )
+                    SettingsToggleRow(
+                        context.getString(R.string.iptv_settings_prefer_subtitled_sources),
+                        context.getString(R.string.iptv_settings_247_sources_with_subtitle_tracks_first),
+                        s.preferSubtitledSources,
+                        { update { it.copy(preferSubtitledSources = !it.preferSubtitledSources) } }
+                    )
                     SettingsNote(context.getString(R.string.iptv_settings_catch_up_time_shift_is_set_for_each))
                     SubHeading(context.getString(R.string.iptv_settings_connection))
                     SettingsActionRow(
