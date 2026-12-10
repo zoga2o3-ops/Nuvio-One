@@ -1056,6 +1056,15 @@ fun ModernHomeContent(
             val baseDensity = com.nuvio.tv.ui.scale.LocalSectionBaseDensity.current ?: localDensity
             val rowsViewportHeightFraction = if (useLandscapePosters) 0.49f else 0.52f
             val rowsViewportHeight = remember(screenHeight, rowsViewportHeightFraction) { screenHeight * rowsViewportHeightFraction }
+            // The rows viewport keeps a constant pixel height at every interface scale: its
+            // height is the base-density rows height re-expressed in scaled dp. The hero media
+            // is pinned at base density, so a scaled-px viewport would move the first row into
+            // the hero (scale up) or leave a gap under it (scale down); a constant-px viewport
+            // keeps the rows' top edge where the hero and title block expect it, bottom-anchored
+            // to the screen at every scale.
+            val rowsViewportHeightBaseDp = remember(rowsViewportHeight, localDensity, baseDensity) {
+                with(localDensity) { with(baseDensity) { rowsViewportHeight.toPx() }.toDp() }
+            }
             val rowTitleLineHeight = MaterialTheme.typography.titleMedium.lineHeight
             val rowTitleHeight = remember(rowTitleLineHeight, baseDensity) {
                 with(baseDensity) {
@@ -1150,10 +1159,10 @@ fun ModernHomeContent(
                 )
             }
 
-            val heroMetadataModifier = remember(rowHorizontalPadding, rowsViewportHeight) {
+            val heroMetadataModifier = remember(rowHorizontalPadding, rowsViewportHeightBaseDp) {
                 Modifier
                     .align(Alignment.BottomStart)
-                    .padding(start = rowHorizontalPadding, end = NuvioTheme.spacing.xxxl, bottom = NuvioTheme.spacing.none + rowsViewportHeight + NuvioTheme.spacing.lg)
+                    .padding(start = rowHorizontalPadding, end = NuvioTheme.spacing.xxxl, bottom = NuvioTheme.spacing.none + rowsViewportHeightBaseDp + NuvioTheme.spacing.lg)
                     .fillMaxWidth(MODERN_HERO_TEXT_WIDTH_FRACTION)
             }
 
@@ -1231,7 +1240,7 @@ fun ModernHomeContent(
                 isFastScrolling = isFastScrolling,
                 onFastScrollingChanged = onFastScrollingChangedLambda,
                 contentFocusRequester = contentFocusRequester,
-                rowsViewportHeight = rowsViewportHeight,
+                rowsViewportHeight = rowsViewportHeightBaseDp,
                 catalogBottomPadding = NuvioTheme.spacing.none,
                 verticalRowBringIntoViewSpec = verticalRowBringIntoViewSpec,
                 onRowItemFocusedInternal = onRowItemFocusedInternalLambda,
