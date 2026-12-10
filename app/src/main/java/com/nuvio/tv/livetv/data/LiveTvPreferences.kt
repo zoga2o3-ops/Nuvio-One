@@ -2103,7 +2103,8 @@ class LiveTvPreferences @Inject constructor(
                             v = encodePlaylists(decodePlaylists(v).map { r ->
                                 localPlaylists[r.id]?.let { l ->
                                     if (l.url != r.url || l.xtreamServer != r.xtreamServer || l.xtreamUsername != r.xtreamUsername ||
-                                        l.xtreamPassword != r.xtreamPassword || l.sourceType != r.sourceType || l.stalkerConfig != r.stalkerConfig || l.userAgent != r.userAgent || l.streamFormat != r.streamFormat
+                                        l.xtreamPassword != r.xtreamPassword || l.sourceType != r.sourceType || l.stalkerConfig != r.stalkerConfig || l.userAgent != r.userAgent || l.streamFormat != r.streamFormat ||
+                                        l.seriesId != r.seriesId || l.seriesAnchorMs != r.seriesAnchorMs || l.seriesType != r.seriesType || l.seriesEntries != r.seriesEntries
                                     ) changed += r.id
                                     r.copy(
                                         lastUpdatedMs = l.lastUpdatedMs, lastError = l.lastError, channelCount = l.channelCount,
@@ -2185,7 +2186,13 @@ class LiveTvPreferences @Inject constructor(
                     dispatcharr = o.optBoolean("dispatcharr", false),
                     // Add-on lists: without these the saved list can't find its catalog again.
                     addonType = o.optString("addonType"),
-                    addonCatalog = o.optString("addonCatalog")
+                    addonCatalog = o.optString("addonCatalog"),
+                    // Series channels: without these the channel can't find its series or its loop start.
+                    seriesId = o.optString("seriesId"),
+                    seriesType = o.optString("seriesType").ifBlank { "series" },
+                    seriesPoster = o.optString("seriesPoster"),
+                    seriesAnchorMs = o.optLong("seriesAnchorMs", 0L),
+                    seriesEntries = o.optString("seriesEntries")
                 )
             }
         }.getOrDefault(emptyList())
@@ -2221,6 +2228,11 @@ class LiveTvPreferences @Inject constructor(
                         if (type.isNotBlank()) put("sourceType", type)
                         if (s.addonType.isNotBlank()) put("addonType", s.addonType)
                         if (s.addonCatalog.isNotBlank()) put("addonCatalog", s.addonCatalog)
+                        if (s.isSeries) {
+                            put("seriesId", s.seriesId).put("seriesType", s.seriesType)
+                                .put("seriesPoster", s.seriesPoster).put("seriesAnchorMs", s.seriesAnchorMs)
+                            if (s.seriesEntries.isNotBlank()) put("seriesEntries", s.seriesEntries)
+                        }
                         s.stalkerConfig?.let { put("stalkerConfig", JSONObject(it.toJson().toString())) }
                     }
             )

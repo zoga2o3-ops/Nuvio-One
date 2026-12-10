@@ -113,6 +113,23 @@ data class PlaylistSource(
     val addonType: String = "",
     val addonCatalog: String = "",
     /**
+     * Series channels ([sourceType] "series"): one series turned into a 24/7 channel. [seriesId]
+     * is the series' canonical id (its IMDb id when it has one), [seriesType] the type its streams
+     * and meta are asked for ("series" normally), [seriesPoster] its artwork, and [seriesAnchorMs]
+     * when the channel was made — its episode loop runs from there. The episode order itself is
+     * saved next to the playlist file (see SeriesChannels), not here.
+     */
+    val seriesId: String = "",
+    val seriesType: String = "series",
+    val seriesPoster: String = "",
+    val seriesAnchorMs: Long = 0L,
+    /**
+     * The aggregate "Nuvio One 24/7" playlist only: every series channel it carries, as a JSON
+     * array of {i,t,a,n,p} entries (series id, type, loop anchor, title, poster — see
+     * SeriesChannels.Entry). Blank on a legacy one-series playlist, which uses the fields above.
+     */
+    val seriesEntries: String = "",
+    /**
      * Add-on channel lists: their channels get listings from your guides by channel name (they
      * have no guide ids of their own). Switched off when the matches are wrong.
      */
@@ -128,7 +145,10 @@ data class PlaylistSource(
     val isStalker: Boolean get() = sourceType == "stalker" || stalkerConfig != null
     /** A channel list from an installed add-on (like CNCVerse Bridge), not a provider playlist. */
     val isAddon: Boolean get() = sourceType == ADDON_TYPE && !isStalker
-    val isXtream: Boolean get() = !isStalker && !isAddon && xtreamServer.isNotBlank()
+    /** Series running as 24/7 channels: one legacy series, or the aggregate playlist's entries. */
+    val isSeries: Boolean
+        get() = sourceType == SERIES_TYPE && (seriesId.isNotBlank() || seriesEntries.isNotBlank()) && !isStalker
+    val isXtream: Boolean get() = !isStalker && !isAddon && !isSeries && xtreamServer.isNotBlank()
     val hasCatalog: Boolean get() = isXtream || isStalker
 
     /** True when both entries can safely point at the same cached Xtream catalogue. */
@@ -143,7 +163,7 @@ data class PlaylistSource(
      * ([linkServer]). Null for anything else.
      */
     val m3uLogin: Triple<String, String, String>? get() {
-        if (isStalker || isXtream || isAddon) return null
+        if (isStalker || isXtream || isAddon || isSeries) return null
         return loginInLink() ?: linkServer.takeIf { it.isNotBlank() && linkUsername.isNotBlank() }
             ?.let { Triple(it, linkUsername, linkPassword) }
     }
@@ -191,14 +211,14 @@ data class PlaylistSource(
     val liveEnabled: Boolean get() = enabled && (!hasCatalog || importLive)
 
     fun resolvedUrl(): String {
-        if (isStalker) return ""
+        if (isStalker || isSeries) return ""
         if (!isXtream) return tidyLink(url)
         return "${xtreamBase()}/get.php?username=${enc(xtreamUsername)}&password=${enc(xtreamPassword)}&type=m3u_plus&output=ts"
     }
 
     /** A channel link from this M3U playlist in the chosen stream format (unchanged on Auto). */
     fun m3uStreamLink(link: String): String {
-        if (hasCatalog || isAddon) return link
+        if (hasCatalog || isAddon || isSeries) return link
         return when (streamFormat) {
             "ts", "m3u8" -> streamLinkAs(link, streamFormat)
             else -> link
@@ -221,6 +241,9 @@ data class PlaylistSource(
     companion object {
         /** [sourceType] of an add-on channel list. */
         const val ADDON_TYPE = "addon"
+
+        /** [sourceType] of a series running as a 24/7 channel. */
+        const val SERIES_TYPE = "series"
 
         /** How another playlist's built-in guide is named in [guidesOff]. */
         fun builtInGuideKey(playlistId: String) = "playlist:$playlistId"

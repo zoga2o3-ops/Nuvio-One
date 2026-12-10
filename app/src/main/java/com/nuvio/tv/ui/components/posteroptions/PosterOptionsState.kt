@@ -16,6 +16,9 @@ data class PosterOptionsState(
     val isWatched: Boolean = false,
     val isLibraryPending: Boolean = false,
     val isWatchedPending: Boolean = false,
+    /** Live TV fork: this series already runs as a 24/7 Live TV channel. */
+    val isSeriesChannel: Boolean = false,
+    val seriesChannelPending: Boolean = false,
     val librarySourceMode: LibrarySourceMode = LibrarySourceMode.LOCAL,
     val libraryListTabs: List<LibraryListTab> = emptyList(),
     val listPickerActive: Boolean = false,

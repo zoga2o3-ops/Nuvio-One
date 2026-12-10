@@ -79,7 +79,12 @@ internal class LiveTvMediaSourceBuilder(
     private fun captionExtractor(factory: DefaultHlsExtractorFactory): HlsExtractorFactory =
         if (observeCaptions) LiveCaptions.Hls(factory) else factory
 
-    fun build(url: String, headers: Map<String, String>, isLive: Boolean): androidx.media3.exoplayer.source.MediaSource {
+    fun build(
+        url: String,
+        headers: Map<String, String>,
+        isLive: Boolean,
+        subtitles: List<MediaItem.SubtitleConfiguration> = emptyList()
+    ): androidx.media3.exoplayer.source.MediaSource {
         // RTSP sources open their own sockets and would bypass the protected HTTP factory.
         require(!requireHttpSources || MultiviewSourcePolicy.allows(url)) {
             "This stream format is unavailable in Multiview"
@@ -89,10 +94,10 @@ internal class LiveTvMediaSourceBuilder(
             require(!strictDrm || MultiviewSourcePolicy.supportsDrmScheme(protection.scheme)) {
                 "This DRM scheme is unavailable in Multiview"
             }
-            buildDrmMediaSource(url, headers, isLive, protection)?.let { return it }
+            buildDrmMediaSource(url, headers, isLive, protection, subtitles)?.let { return it }
             check(!strictDrm) { "Protected stream could not be prepared" }
         }
-        val item = buildMediaItem(url, isLive)
+        val item = buildMediaItem(url, isLive, subtitles)
         // A stream read in one go (not HLS or DASH pieces): its connection is closed once done
         // with, never kept for the next request. Some providers send more than they say, and the
         // leftover was read as the next request's answer ("Unexpected status line"), so the first
@@ -165,7 +170,8 @@ internal class LiveTvMediaSourceBuilder(
         url: String,
         headers: Map<String, String>,
         isLive: Boolean,
-        drm: com.nuvio.tv.livetv.model.DrmInfo
+        drm: com.nuvio.tv.livetv.model.DrmInfo,
+        subtitles: List<MediaItem.SubtitleConfiguration> = emptyList()
     ): androidx.media3.exoplayer.source.MediaSource? = runCatching {
         val http = com.nuvio.tv.core.vpn.protectHttpFactory(LiveDns.httpFactory(DefaultHttpDataSource.Factory()
             .setUserAgent(headers["User-Agent"] ?: LiveTvRepository.DEFAULT_UA)
@@ -174,7 +180,7 @@ internal class LiveTvMediaSourceBuilder(
             .setConnectTimeoutMs(15_000)
             .setReadTimeoutMs(20_000), headers, headers["User-Agent"] ?: LiveTvRepository.DEFAULT_UA),
             headers, headers["User-Agent"] ?: LiveTvRepository.DEFAULT_UA)
-        val itemBuilder = buildMediaItem(url, isLive).buildUpon()
+        val itemBuilder = buildMediaItem(url, isLive, subtitles).buildUpon()
         if (drm.manifestType == "mpd" || url.lowercase().contains(".mpd")) itemBuilder.setMimeType(MimeTypes.APPLICATION_MPD)
         if (drm.manifestType == "hls") itemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
         // Single-channel defaults remain unchanged; strict multiview accepts supported aliases only.
@@ -269,8 +275,13 @@ internal class LiveTvMediaSourceBuilder(
         return org.json.JSONObject().put("keys", org.json.JSONArray(keys)).put("type", "temporary").toString()
     }
 
-    private fun buildMediaItem(url: String, isLive: Boolean): MediaItem {
+    private fun buildMediaItem(
+        url: String,
+        isLive: Boolean,
+        subtitles: List<MediaItem.SubtitleConfiguration> = emptyList()
+    ): MediaItem {
         val builder = MediaItem.Builder().setUri(Uri.parse(url))
+        if (subtitles.isNotEmpty()) builder.setSubtitleConfigurations(subtitles)
         mediaId?.let(builder::setMediaId)
         mediaMetadata?.let(builder::setMediaMetadata)
         val lower = url.lowercase().substringBefore('?')

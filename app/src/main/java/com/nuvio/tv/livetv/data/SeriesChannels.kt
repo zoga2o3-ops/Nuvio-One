@@ -1,0 +1,376 @@
+package com.nuvio.tv.livetv.data
+
+import android.util.Log
+import com.nuvio.tv.core.debrid.DirectDebridPlayableResult
+import com.nuvio.tv.core.debrid.DirectDebridResolver
+import com.nuvio.tv.core.network.NetworkResult
+import com.nuvio.tv.domain.model.AddonStreams
+import com.nuvio.tv.domain.model.Meta
+import com.nuvio.tv.domain.model.Stream
+import com.nuvio.tv.domain.repository.MetaRepository
+import com.nuvio.tv.domain.repository.StreamRepository
+import com.nuvio.tv.livetv.model.LiveChannel
+import com.nuvio.tv.livetv.model.PlaylistSource
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.io.IOException
+import java.net.URLDecoder
+import java.net.URLEncoder
+import java.security.MessageDigest
+
+/**
+ * Series turned into 24/7 Live TV channels. A series channel's playlist link is a placeholder
+ * ([PREFIX] + loop anchor, type and series id): it has no stream of its own. Whoever plays it
+ * asks [SeriesSchedule] which episode is on now, then asks the add-ons for that episode's
+ * stream ([pick]) and joins in at the loop offset. The episode order is saved beside the
+ * channel's playlist file (see [scheduleFile]); several series can share one playlist (the
+ * aggregate [AGGREGATE_ID], whose entries are [Entry]s in its `seriesEntries` JSON).
+ */
+object SeriesChannels {
+    private const val PREFIX = "series-ref:"
+    private const val STREAM_WAIT_MS = 20_000L
+    private const val META_WAIT_MS = 30_000L
+
+    const val AGGREGATE_ID = "nuvio_one_247"
+    const val AGGREGATE_NAME = "Nuvio One 24/7"
+    private const val MAX_DEBRID_RESOLVES = 8
+
+    fun isRef(url: String?): Boolean = url?.startsWith(PREFIX) == true
+
+    /** The series' own id when it has an IMDb one, else the id it was asked by. */
+    fun canonicalId(id: String, imdbId: String?): String =
+        imdbId?.takeIf { it.startsWith("tt") } ?: id
+
+    fun ref(anchorMs: Long, type: String, seriesId: String): String =
+        PREFIX + anchorMs + "/" + enc(type) + "/" + enc(seriesId)
+
+    private fun decode(url: String): Ref? {
+        val body = url.removePrefix(PREFIX)
+        val parts = body.split("/", limit = 3)
+        if (parts.size == 3) {
+            val anchor = parts[0].toLongOrNull() ?: return null
+            val type = dec(parts[1]).takeIf { it.isNotBlank() } ?: return null
+            val id = dec(parts[2]).takeIf { it.isNotBlank() } ?: return null
+            return Ref(anchor, type, id)
+        }
+        val legacy = body.split("|", limit = 3)
+        if (legacy.size == 3) {
+            val anchor = legacy[0].toLongOrNull() ?: return null
+            val type = dec(legacy[1]).takeIf { it.isNotBlank() } ?: return null
+            val id = dec(legacy[2]).takeIf { it.isNotBlank() } ?: return null
+            return Ref(anchor, type, id)
+        }
+        val anchorOnly = body.toLongOrNull() ?: return null
+        return Ref(anchorOnly, "series", "")
+    }
+
+    fun decodeRef(url: String?): Ref? {
+        if (url == null || !isRef(url)) return null
+        return decode(url)
+    }
+
+    private fun enc(s: String): String =
+        URLEncoder.encode(s, "UTF-8").replace("+", "%20")
+
+    private fun dec(s: String): String =
+        runCatching { URLDecoder.decode(s, "UTF-8") }.getOrDefault(s)
+
+    /** The deterministic playlist id a series' schedule file is keyed by. */
+    fun playlistIdFor(seriesId: String): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest(seriesId.toByteArray(Charsets.UTF_8))
+        return "series_" + digest.joinToString("") { it.toInt().and(0xFF).toString(16).padStart(2, '0') }.take(32)
+    }
+
+    fun entryIds(pl: PlaylistSource): Set<String> =
+        parseEntries(pl.seriesEntries).mapTo(HashSet()) { it.seriesId }
+
+    fun parseEntries(json: String): List<Entry> {
+        if (json.isBlank()) return emptyList()
+        return runCatching {
+            val arr = JSONArray(json)
+            (0 until arr.length()).mapNotNull { i ->
+                val o = arr.optJSONObject(i) ?: return@mapNotNull null
+                val id = o.optString("i").trim().takeIf { it.isNotBlank() } ?: return@mapNotNull null
+                Entry(
+                    seriesId = id,
+                    type = o.optString("t").trim().ifBlank { "series" },
+                    anchorMs = o.optLong("a", 0L),
+                    name = o.optString("n").trim(),
+                    poster = o.optString("p").trim()
+                )
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun serializeEntries(entries: List<Entry>): String {
+        val arr = JSONArray()
+        entries.forEach { e ->
+            arr.put(
+                JSONObject()
+                    .put("i", e.seriesId).put("t", e.type).put("a", e.anchorMs)
+                    .put("n", e.name).put("p", e.poster)
+            )
+        }
+        return arr.toString()
+    }
+
+    fun withEntry(entriesJson: String, entry: Entry): String =
+        serializeEntries(parseEntries(entriesJson).filterNot { it.seriesId == entry.seriesId } + entry)
+
+    fun withoutEntries(entriesJson: String, ids: Set<String>): String =
+        serializeEntries(parseEntries(entriesJson).filterNot { it.seriesId in ids })
+
+    /** The series' IMDb id from a series channel (its ref, else its key), or null. */
+    fun imdbIdFor(channel: LiveChannel): String? {
+        val candidate = decodeRef(channel.url)?.seriesId?.takeIf { it.isNotBlank() }
+            ?: channel.key.substringAfter("|", "").substringBefore("|")
+        return candidate?.substringBefore(':')?.takeIf { it.startsWith("tt") }
+    }
+
+    fun scheduleKeyFor(channel: LiveChannel): String {
+        val seriesId = decodeRef(channel.url)?.seriesId?.takeIf { it.isNotBlank() }
+        return if (seriesId != null) playlistIdFor(seriesId) else channel.sourceId
+    }
+
+    /** Schedule keys to try for a channel: its series key first, then its playlist's own id. */
+    fun scheduleKeysFor(channel: LiveChannel): List<String> {
+        val primary = scheduleKeyFor(channel)
+        return if (primary == channel.sourceId) listOf(primary) else listOf(primary, channel.sourceId)
+    }
+
+    fun readScheduleFor(filesDir: File, channel: LiveChannel): SeriesSchedule? =
+        scheduleKeysFor(channel).firstNotNullOfOrNull { key -> readSchedule(scheduleFile(filesDir, key)) }
+
+    fun scheduleFile(filesDir: File, playlistId: String): File =
+        File(File(filesDir, "livetv/playlists"), "${fileNameForId(playlistId)}.series")
+
+    fun writeSchedule(file: File, schedule: SeriesSchedule) {
+        file.parentFile?.mkdirs()
+        val tmp = File(file.parentFile, file.name + ".tmp")
+        try {
+            tmp.bufferedWriter(Charsets.UTF_8).use { out ->
+                out.write(
+                    if (schedule.language.isNotBlank()) "${schedule.anchorMs}|${schedule.language}"
+                    else schedule.anchorMs.toString()
+                )
+                out.write("\n")
+                for (ep in schedule.episodes) {
+                    out.write(
+                        listOf(
+                            cleanField(ep.videoId),
+                            ep.season?.toString() ?: "",
+                            ep.episode?.toString() ?: "",
+                            ep.durationMs.toString(),
+                            cleanField(ep.title)
+                        ).joinToString("\t")
+                    )
+                    out.write("\n")
+                }
+            }
+            if (!tmp.renameTo(file)) { tmp.copyTo(file, overwrite = true); tmp.delete() }
+        } finally {
+            if (tmp.exists()) tmp.delete()
+        }
+    }
+
+    fun readSchedule(file: File): SeriesSchedule? = runCatching {
+        val lines = file.readLines(Charsets.UTF_8)
+        val head = lines.firstOrNull()?.trim() ?: return null
+        val anchor = head.substringBefore('|').toLongOrNull() ?: return null
+        val language = head.substringAfter('|', "").trim()
+        val episodes = lines.drop(1).mapNotNull { line ->
+            val p = line.split("\t", limit = 5)
+            if (p.size < 4) return@mapNotNull null
+            val duration = p[3].toLongOrNull() ?: return@mapNotNull null
+            if (p[0].isBlank() || duration <= 0L) return@mapNotNull null
+            SeriesEpisode(
+                videoId = p[0],
+                season = p.getOrNull(1)?.toIntOrNull(),
+                episode = p.getOrNull(2)?.toIntOrNull(),
+                title = p.getOrNull(4).orEmpty(),
+                durationMs = duration
+            )
+        }
+        if (episodes.isEmpty()) null else SeriesSchedule(anchor, episodes, language)
+    }.getOrNull()
+
+    /** A language name or code ("English", "en-US", "español") as a short ISO code, or null. */
+    fun normalizeLanguage(raw: String?): String? {
+        val s = raw?.trim()?.lowercase()?.takeIf { it.isNotBlank() } ?: return null
+        val named = mapOf(
+            "english" to "en", "spanish" to "es", "español" to "es", "espanol" to "es",
+            "french" to "fr", "français" to "fr", "german" to "de", "deutsch" to "de",
+            "italian" to "it", "italiano" to "it", "portuguese" to "pt", "português" to "pt",
+            "japanese" to "ja", "korean" to "ko", "chinese" to "zh", "hindi" to "hi",
+            "russian" to "ru", "arabic" to "ar", "turkish" to "tr", "polish" to "pl",
+            "dutch" to "nl", "swedish" to "sv", "norwegian" to "no", "danish" to "da",
+            "finnish" to "fi", "czech" to "cs", "greek" to "el", "hebrew" to "he",
+            "thai" to "th", "vietnamese" to "vi", "indonesian" to "id"
+        )
+        named[s]?.let { return it }
+        val code = s.substringBefore('-').substringBefore('_').substringBefore(' ').trim()
+        return code.takeIf { it.length in 2..3 && it.all(Char::isLetter) }
+    }
+
+    private fun cleanField(s: String): String =
+        s.replace('\t', ' ').replace('\n', ' ').replace('\r', ' ')
+
+    /** The episode order from a series' meta, in season/episode order on a loop from [anchorMs]. */
+    fun scheduleFromMeta(meta: Meta, anchorMs: Long): SeriesSchedule {
+        val episodes = meta.watchableEpisodes()
+            .sortedWith(compareBy<com.nuvio.tv.domain.model.Video> { it.season ?: Int.MAX_VALUE }
+                .thenBy { it.episode ?: Int.MAX_VALUE })
+            .map { video ->
+                SeriesEpisode(
+                    videoId = video.id,
+                    season = video.season,
+                    episode = video.episode,
+                    title = video.title,
+                    durationMs = SeriesSchedule.durationMsOrDefault(video.runtime, meta.runtime)
+                )
+            }
+        return SeriesSchedule(anchorMs, episodes, normalizeLanguage(meta.language).orEmpty())
+    }
+
+    /** A series' episode order from its addons' meta, or null when none answers in time. */
+    suspend fun fetchSchedule(
+        metaRepository: MetaRepository,
+        type: String,
+        seriesId: String,
+        anchorMs: Long
+    ): SeriesSchedule? {
+        val result = try {
+            withTimeoutOrNull(META_WAIT_MS) {
+                metaRepository.getMetaFromAllAddons(type, seriesId)
+                    .first { it is NetworkResult.Success && it.data.videos.isNotEmpty() }
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            null
+        }
+        val meta = (result as? NetworkResult.Success)?.data ?: return null
+        return scheduleFromMeta(meta, anchorMs).takeIf { it.episodes.isNotEmpty() }
+    }
+
+    fun playlistText(name: String, poster: String?, link: String): String =
+        "#EXTM3U\n" + entryText(name, poster, link)
+
+    fun entryText(name: String, poster: String?, link: String): String {
+        val logo = poster?.trim()?.replace('"', '\'') ?: ""
+        val cleanName = cleanField(name)
+        val group = cleanName.replace('"', '\'')
+        return "#EXTINF:-1 tvg-logo=\"$logo\" group-title=\"$group\",$cleanName\n$link\n"
+    }
+
+    /** A playable link for [episode] now: the [attempt]-th direct stream, resolving debrid ones if needed. */
+    suspend fun pick(
+        streamRepository: StreamRepository,
+        channel: LiveChannel,
+        episode: SeriesEpisode,
+        attempt: Int = 0,
+        debridResolver: DirectDebridResolver? = null
+    ): Link {
+        val ref = decodeRef(channel.url) ?: run {
+            Log.w("SeriesChannels", "decode failed for ${channel.name}: url=${channel.url.take(64)} len=${channel.url.length}")
+            throw SeriesLinkException("This channel's series details are damaged. Update the playlist in Live TV settings.")
+        }
+        val groups = streamGroups(streamRepository, ref.type, episode)
+        val links = playableLinks(groups, episode, attempt.coerceAtLeast(0), debridResolver)
+        if (links.isEmpty()) {
+            throw SeriesLinkException(
+                "${channel.name} has no playable stream for this episode at the moment. " +
+                    "Try again later, or open the series and check its streams play there."
+            )
+        }
+        return links[attempt.coerceAtLeast(0) % links.size]
+    }
+
+    suspend fun playableLinks(
+        groups: List<AddonStreams>,
+        episode: SeriesEpisode,
+        attempt: Int,
+        debridResolver: DirectDebridResolver?
+    ): List<Link> {
+        val streams = groups.flatMap { it.streams }
+        val links = streams.mapNotNull { it.toLink() }.distinctBy { it.url }.toMutableList()
+        if (debridResolver == null || links.size > attempt) return links
+        val seen = links.mapTo(HashSet()) { it.url }
+        var resolves = 0
+        for (stream in streams) {
+            if (links.size > attempt || resolves >= MAX_DEBRID_RESOLVES) break
+            if (stream.toLink() != null) continue
+            if (!debridResolver.shouldResolveToPlayableStream(stream)) continue
+            resolves++
+            val resolved = (debridResolver.resolveToPlayableStream(stream, episode.season, episode.episode)
+                as? DirectDebridPlayableResult.Success)?.stream?.let { it.toLink() } ?: continue
+            if (seen.add(resolved.url)) links += resolved
+        }
+        return links
+    }
+
+    private suspend fun streamGroups(
+        streamRepository: StreamRepository,
+        type: String,
+        episode: SeriesEpisode
+    ): List<AddonStreams> {
+        val cached = streamRepository.getCachedStreamsFromAllAddons(
+            type, episode.videoId, episode.season, episode.episode
+        )
+        if (cached != null && directLinks(cached).isNotEmpty()) return cached
+        var latest: List<AddonStreams> = emptyList()
+        try {
+            withTimeout(STREAM_WAIT_MS) {
+                streamRepository.getStreamsFromAllAddons(
+                    type, episode.videoId, episode.season, episode.episode
+                ).collect { result ->
+                    if (result is NetworkResult.Success) latest = result.data
+                }
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            if (latest.isEmpty()) throw failure
+        }
+        return latest
+    }
+
+    fun directLinks(groups: List<AddonStreams>): List<Link> =
+        groups.flatMap { it.streams }.mapNotNull { it.toLink() }.distinctBy { it.url }
+
+    private fun Stream.toLink(): Link? {
+        val link = getStreamUrl()?.takeIf { it.startsWith("http://") || it.startsWith("https://") } ?: return null
+        val headers = behaviorHints?.proxyHeaders?.request ?: emptyMap()
+        val subs = subtitles.filter { it.url.startsWith("http://") || it.url.startsWith("https://") }
+        return Link(link, headers, subs)
+    }
+
+    fun failureMessage(e: Throwable, channel: LiveChannel): String =
+        (e as? SeriesLinkException)?.message
+            ?: "${channel.name} couldn't start. ${e.message?.takeIf { it.isNotBlank() } ?: "Try again in a moment."}"
+
+    data class Ref(val anchorMs: Long, val type: String, val seriesId: String)
+
+    data class Link(
+        val url: String,
+        val headers: Map<String, String>,
+        /** Subtitles the add-on offered with this stream (empty when it offered none). */
+        val subtitles: List<com.nuvio.tv.domain.model.Subtitle> = emptyList()
+    )
+
+    class SeriesLinkException(message: String) : IOException(message)
+
+    data class Entry(
+        val seriesId: String,
+        val type: String,
+        val anchorMs: Long,
+        val name: String,
+        val poster: String
+    )
+}

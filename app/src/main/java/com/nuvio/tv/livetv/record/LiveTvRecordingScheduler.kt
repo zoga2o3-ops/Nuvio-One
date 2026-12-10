@@ -10,6 +10,8 @@ import android.util.Log
 import com.nuvio.tv.livetv.data.CatchupUrlBuilder
 import com.nuvio.tv.livetv.data.LiveTvPreferences
 import com.nuvio.tv.livetv.data.LiveTvRepository
+import com.nuvio.tv.livetv.data.SeriesChannels
+import com.nuvio.tv.livetv.player.SeriesPlayerEntryPoint
 import com.nuvio.tv.livetv.model.CatchupInfo
 import com.nuvio.tv.livetv.model.EpgProgram
 import com.nuvio.tv.livetv.model.LiveChannel
@@ -466,7 +468,15 @@ class LiveTvRecordingScheduler @Inject constructor(
                 scope.launch {
                     val full = s.withGuideDetails()
                     runCatching {
-                        recorder.start(channel, channel.url, title, full.episode, full.description,
+                        var recChannel = channel
+                        var recUrl = channel.url
+                        if (SeriesChannels.isRef(channel.url)) {
+                            val resolved = seriesRecordingLink(channel, program.startMs)
+                                ?: throw java.io.IOException("no playable stream for this episode")
+                            recChannel = resolved.first
+                            recUrl = resolved.second
+                        }
+                        recorder.start(recChannel, recUrl, title, full.episode, full.description,
                             program.startMs, program.stopMs, program.stopMs + padPost,
                             onFinished = { seriesId?.let { keepOnlyNewest(it) } }, seriesId = seriesId)
                     }.onFailure { LiveTvNotice.show("Couldn't start recording \"$title\": ${it.message ?: "storage unavailable"}") }
@@ -822,6 +832,24 @@ class LiveTvRecordingScheduler @Inject constructor(
         runCatching { am.cancel(pending(s)) }
     }
 
+    /**
+     * A series channel's episode at [atMs] as a recordable link: the recorder reads the episode
+     * file from its start, so a recording holds the whole episode even mid-broadcast.
+     */
+    private suspend fun seriesRecordingLink(channel: LiveChannel, atMs: Long): Pair<LiveChannel, String>? {
+        val entryPoint = runCatching {
+            EntryPointAccessors.fromApplication(context.applicationContext, SeriesPlayerEntryPoint::class.java)
+        }.getOrNull() ?: return null
+        val repo = runCatching { entryPoint.streamRepository() }.getOrNull() ?: return null
+        val debridResolver = runCatching { entryPoint.directDebridResolver() }.getOrNull()
+        val schedule = withContext(Dispatchers.IO) {
+            SeriesChannels.readScheduleFor(context.filesDir, channel)
+        } ?: return null
+        val slot = schedule.at(atMs) ?: return null
+        val link = runCatching { SeriesChannels.pick(repo, channel, slot.episode, 0, debridResolver) }.getOrNull() ?: return null
+        return channel.copy(headers = link.headers) to link.url
+    }
+
     /** An alarm went off (or a time already passed): start the recording or the download. */
     fun fire(id: String) {
         scope.launch {
@@ -843,7 +871,18 @@ class LiveTvRecordingScheduler @Inject constructor(
                 }
                 val channel = freshChannel(s.channel)
                 if (!matchKeyword) markSeen(s)
-                val recording = recorder.start(channel, channel.url, s.title, s.episode, s.description, s.startMs, s.stopMs, s.stopMs + s.post,
+                var recChannel = channel
+                var recUrl = channel.url
+                if (SeriesChannels.isRef(channel.url)) {
+                    val resolved = seriesRecordingLink(channel, s.startMs)
+                    if (resolved == null) {
+                        drop(s, "\"${s.title}\" couldn't be recorded: no playable stream for this episode")
+                        return@launch
+                    }
+                    recChannel = resolved.first
+                    recUrl = resolved.second
+                }
+                val recording = recorder.start(recChannel, recUrl, s.title, s.episode, s.description, s.startMs, s.stopMs, s.stopMs + s.post,
                     onFinished = { rec -> s.seriesId?.let { keepOnlyNewest(it) } }, seriesId = s.seriesId)
                 if (matchKeyword && recording.isRecording && recording.channelKey == channel.key && recording.programStartMs != s.startMs) {
                     // The recorder kept the channel's earlier airing, which may still have padding

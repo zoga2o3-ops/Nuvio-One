@@ -75,7 +75,7 @@ internal enum class PanelMode { LIVE, CATCHUP, SHIFT }
  * the timeline, back 30, play/pause, forward 30 and the gear; the rest are kept for the keys
  * that still name them, and live in the gear panel.
  */
-internal enum class PanelControl { TIMELINE, BACK, PLAY, FORWARD, LIVE, CC, AUDIO, SIZE, SLEEP, GAME, PIN, BELL, BACKUPS, SPORTS, MORE }
+internal enum class PanelControl { TIMELINE, BACK, PLAY, FORWARD, LIVE, CC, AUDIO, SIZE, SLEEP, GAME, PIN, BELL, BACKUPS, SPORTS, MORE, NEXT_EPISODE }
 
 /** Timeline: everything in wall-clock milliseconds. */
 internal data class PanelTimeline(
@@ -142,7 +142,7 @@ internal object BarPart {
 }
 
 /** Which controls the bar offers: back 30 / forward 30 only where you can skip, and the gear. */
-internal fun panelControls(mode: PanelMode, paused: Boolean, canSkip: Boolean, bell: Boolean = false, pin: Boolean = false, backups: Boolean = false, sports: Boolean = false, game: Boolean = false): List<PanelControl> = buildList {
+internal fun panelControls(mode: PanelMode, paused: Boolean, canSkip: Boolean, bell: Boolean = false, pin: Boolean = false, backups: Boolean = false, sports: Boolean = false, game: Boolean = false, nextEpisode: Boolean = false): List<PanelControl> = buildList {
     val transport = mode != PanelMode.LIVE || paused
     // The timeline itself can be grabbed (Up from the buttons) and moved with ◀ / ▶.
     if (transport && canSkip) add(PanelControl.TIMELINE)
@@ -158,6 +158,8 @@ internal fun panelControls(mode: PanelMode, paused: Boolean, canSkip: Boolean, b
     // Other copies of this channel (same name, any quality or playlist), right before the gear.
     if (backups) add(PanelControl.BACKUPS)
     if (sports) add(PanelControl.SPORTS)
+    // Series channels: next episode (you can't fast-forward a live slot, so this jumps it).
+    if (nextEpisode) add(PanelControl.NEXT_EPISODE)
     add(PanelControl.MORE)
 }
 
@@ -256,6 +258,8 @@ internal fun LiveTvPlayerPanel(
     onBackupsBounds: (androidx.compose.ui.geometry.Rect) -> Unit = {},
     /** Opens the Sports games, streams and layout controls from the Now Playing bar. */
     onMultiview: () -> Unit = {},
+    /** Series channels: jump the playout clock to the next episode (the panel's Next episode). */
+    onNextEpisode: () -> Unit = {},
 ) {
     val colors = NuvioTheme.colors
     val accent = colors.Secondary
@@ -428,6 +432,10 @@ internal fun LiveTvPlayerPanel(
                                 if (PanelControl.SPORTS in controls) {
                                     MultiviewButton(focused = focused == PanelControl.SPORTS && !inRow,
                                         onClick = onMultiview)
+                                    Spacer(Modifier.width(8.dp))
+                                }
+                                if (PanelControl.NEXT_EPISODE in controls) {
+                                    PillButton(Icons.Default.SkipNext, "Next episode", focused == PanelControl.NEXT_EPISODE && !inRow, onNextEpisode)
                                     Spacer(Modifier.width(8.dp))
                                 }
                                 RoundButton(Icons.Default.Settings, focused = focused == PanelControl.MORE && !inRow, big = false)

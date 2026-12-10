@@ -85,6 +85,10 @@ fun PosterOptionsDialog(
     /** Live TV fork: the Calendar's bell for a show ("Ring the bell…"), when offered. */
     bellLabel: String? = null,
     onBell: () -> Unit = {},
+    /** Live TV fork: turn a series into a 24/7 channel ("Add as Live TV channel"), when offered. */
+    seriesChannelLabel: String? = null,
+    onSeriesChannel: () -> Unit = {},
+    seriesChannelPending: Boolean = false,
     /** Curio ratings: Rate, opening Not for me, Like it and Love it. Offered for films and series. */
     showRate: Boolean = false,
     onRate: (com.nuvio.tv.core.curio.CurioReaction) -> Unit = {},
@@ -146,6 +150,20 @@ fun PosterOptionsDialog(
                 )
             ) {
                 Text(bellLabel)
+            }
+        }
+
+        if (seriesChannelLabel != null) {
+            Button(
+                onClick = onSeriesChannel,
+                enabled = !seriesChannelPending,
+                modifier = Modifier.fillMaxWidth(),
+                colors = ButtonDefaults.colors(
+                    containerColor = NuvioTheme.colors.BackgroundCard,
+                    contentColor = NuvioTheme.colors.TextPrimary
+                )
+            ) {
+                Text(seriesChannelLabel)
             }
         }
 
@@ -336,6 +354,16 @@ fun PosterOptionsHost(
                 bell?.toggle?.invoke()
                 controller.dismiss()
             },
+            // A series channel: the menu stays open while it is added, so the line can change.
+            seriesChannelLabel = if (isSeries) {
+                when {
+                    state.seriesChannelPending -> context.getString(R.string.series_channel_adding)
+                    state.isSeriesChannel -> context.getString(R.string.series_channel_remove)
+                    else -> context.getString(R.string.series_channel_add)
+                }
+            } else null,
+            onSeriesChannel = { controller.toggleSeriesChannel() },
+            seriesChannelPending = state.seriesChannelPending,
             showRate = rateKey != null && curioStore != null,
             // Rating keeps the menu open, so Rate shows the rating that was chosen, as on the Curio page.
             currentRating = rateKey?.let { curioRatingOf(reactionsNow, it) },

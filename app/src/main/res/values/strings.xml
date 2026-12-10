@@ -380,6 +380,13 @@
     <string name="appearance_amoled_surfaces_mode_subtitle">Also make cards, panels, and containers pure black</string>
     <string name="appearance_startup_splash">Startup Splash</string>
     <string name="appearance_startup_splash_subtitle">Show logo and loading indicator after selecting a profile</string>
+    <string name="series_channel_add">Add as Live TV channel</string>
+    <string name="series_channel_remove">Remove Live TV channel</string>
+    <string name="series_channel_adding">Adding channel…</string>
+    <string name="series_channel_added_notice">%1$s is now a Live TV channel: its episodes play around the clock in Live TV</string>
+    <string name="series_channel_removed_notice">Removed the Live TV channel for %1$s</string>
+    <string name="series_channel_failed_notice">Couldn\'t add %1$s as a Live TV channel</string>
+    <string name="series_channel_no_episodes">%1$s has no episodes to build a channel from</string>
     <string name="appearance_settings_style">Settings Style</string>
     <string name="appearance_settings_style_subtitle">Choose how the settings screens are presented</string>
     <string name="appearance_launcher_artwork">Launcher Artwork</string>
