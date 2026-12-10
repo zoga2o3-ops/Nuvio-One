@@ -1822,6 +1822,12 @@ class LiveTvViewModel @Inject constructor(
     }
 
     private fun startRecording(channel: LiveChannel, stopAtMs: Long?, show: EpgProgram?, onResult: (String) -> Unit) {
+        // Custom 24/7 series channels play episodes from the add-ons: recording them is off
+        // (the episode can be downloaded from its series page instead).
+        if (com.nuvio.tv.livetv.data.SeriesChannels.isRef(channel.url)) {
+            onResult("Series channels can't be recorded. Download the episode from its series page instead.")
+            return
+        }
         recorder.activeFor(channel.key)?.let { onResult("This channel is already recording"); return }
         if (!startingRecordings.add(channel.key)) { onResult("This recording is starting"); return }
         val now = System.currentTimeMillis()

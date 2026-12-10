@@ -144,8 +144,18 @@ object SeriesChannels {
         return if (primary == channel.sourceId) listOf(primary) else listOf(primary, channel.sourceId)
     }
 
-    fun readScheduleFor(filesDir: File, channel: LiveChannel): SeriesSchedule? =
-        scheduleKeysFor(channel).firstNotNullOfOrNull { key -> readSchedule(scheduleFile(filesDir, key)) }
+    fun readScheduleFor(filesDir: File, channel: LiveChannel): SeriesSchedule? {
+        val keys = scheduleKeysFor(channel)
+        val found = keys.firstNotNullOfOrNull { key -> readSchedule(scheduleFile(filesDir, key)) }
+        if (found == null) {
+            val tried = keys.joinToString { key ->
+                val f = scheduleFile(filesDir, key)
+                "${f.name} exists=${f.exists()} len=${if (f.exists()) f.length() else -1}"
+            }
+            Log.w("SeriesChannels", "No schedule read for ${channel.name} (url=${channel.url.take(80)}): $tried")
+        }
+        return found
+    }
 
     fun scheduleFile(filesDir: File, playlistId: String): File =
         File(File(filesDir, "livetv/playlists"), "${fileNameForId(playlistId)}.series")
@@ -197,7 +207,10 @@ object SeriesChannels {
                 durationMs = duration
             )
         }
-        if (episodes.isEmpty()) null else SeriesSchedule(anchor, episodes, language)
+        if (episodes.isEmpty()) {
+            Log.w("SeriesChannels", "Schedule ${file.name}: ${lines.size} lines, no episodes parsed (head=${head.take(40)})")
+            null
+        } else SeriesSchedule(anchor, episodes, language)
     }.getOrNull()
 
     /** A language name or code ("English", "en-US", "español") as a short ISO code, or null. */
@@ -255,8 +268,16 @@ object SeriesChannels {
         } catch (failure: Exception) {
             null
         }
-        val meta = (result as? NetworkResult.Success)?.data ?: return null
-        return scheduleFromMeta(meta, anchorMs).takeIf { it.episodes.isNotEmpty() }
+        val meta = (result as? NetworkResult.Success)?.data ?: run {
+            Log.i("SeriesChannels", "fetchSchedule $seriesId: no meta answered in time")
+            return null
+        }
+        val schedule = scheduleFromMeta(meta, anchorMs)
+        Log.i(
+            "SeriesChannels",
+            "fetchSchedule $seriesId: ${schedule.episodes.size} episodes, language=${schedule.language.ifBlank { "unknown" }}"
+        )
+        return schedule.takeIf { it.episodes.isNotEmpty() }
     }
 
     fun playlistText(name: String, poster: String?, link: String): String =
@@ -283,6 +304,12 @@ object SeriesChannels {
         }
         val groups = streamGroups(streamRepository, ref.type, episode)
         val links = playableLinks(groups, episode, attempt.coerceAtLeast(0), debridResolver)
+        Log.i(
+            "SeriesChannels",
+            "pick ${channel.name} ${episode.videoId}: ${links.size} link(s), chosen subs=" +
+                (links.firstOrNull()?.subtitles?.size ?: -1) +
+                " host=" + runCatching { java.net.URL(links.firstOrNull()?.url).host }.getOrNull()
+        )
         if (links.isEmpty()) {
             throw SeriesLinkException(
                 "${channel.name} has no playable stream for this episode at the moment. " +
@@ -299,7 +326,10 @@ object SeriesChannels {
         debridResolver: DirectDebridResolver?
     ): List<Link> {
         val streams = groups.flatMap { it.streams }
-        val links = streams.mapNotNull { it.toLink() }.distinctBy { it.url }.toMutableList()
+        // Streams carrying subtitles first (stable): the Subtitles menu should have something
+        // to choose wherever the add-ons offer it, without changing which quality wins otherwise.
+        val links = streams.mapNotNull { it.toLink() }.distinctBy { it.url }
+            .sortedByDescending { it.subtitles.isNotEmpty() }.toMutableList()
         if (debridResolver == null || links.size > attempt) return links
         val seen = links.mapTo(HashSet()) { it.url }
         var resolves = 0

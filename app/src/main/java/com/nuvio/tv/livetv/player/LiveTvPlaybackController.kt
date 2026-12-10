@@ -1390,6 +1390,34 @@ class LiveTvPlaybackController @Inject constructor(
                     )
                 val schedule = withContext(kotlinx.coroutines.Dispatchers.IO) {
                     com.nuvio.tv.livetv.data.SeriesChannels.readScheduleFor(context.filesDir, channel)
+                } ?: run {
+                    // No readable saved schedule (lost, or written by an older format): fetch the
+                    // episode order from the add-ons again and save it, like the playlist refresh.
+                    val ref = com.nuvio.tv.livetv.data.SeriesChannels.decodeRef(channel.url)
+                    val fetched = if (ref != null) {
+                        val metaRepo = runCatching {
+                            dagger.hilt.android.EntryPointAccessors.fromApplication(
+                                context.applicationContext, SeriesPlayerEntryPoint::class.java
+                            ).metaRepository()
+                        }.getOrNull()
+                        if (metaRepo != null) {
+                            com.nuvio.tv.livetv.data.SeriesChannels.fetchSchedule(
+                                metaRepo, ref.type, ref.seriesId, ref.anchorMs
+                            )
+                        } else null
+                    } else null
+                    if (fetched != null) {
+                        withContext(kotlinx.coroutines.Dispatchers.IO) {
+                            com.nuvio.tv.livetv.data.SeriesChannels.writeSchedule(
+                                com.nuvio.tv.livetv.data.SeriesChannels.scheduleFile(
+                                    context.filesDir,
+                                    com.nuvio.tv.livetv.data.SeriesChannels.scheduleKeyFor(channel)
+                                ),
+                                fetched
+                            )
+                        }
+                    }
+                    fetched
                 } ?: throw com.nuvio.tv.livetv.data.SeriesChannels.SeriesLinkException(
                     "${channel.name} has no episode schedule saved. Update the playlist in Live TV settings, then try again."
                 )
@@ -1416,7 +1444,13 @@ class LiveTvPlaybackController @Inject constructor(
                     )
                 if (generation != stalkerGeneration) return@launch
                 com.nuvio.tv.livetv.model.LiveTvLoadReport.add(
-                    "Series channel ${channel.name}: ${resolvedSlot.episode.videoId} at ${resolvedSlot.offsetMs / 60_000} min in"
+                    "Series channel ${channel.name}: ${resolvedSlot.episode.videoId} at ${resolvedSlot.offsetMs / 60_000} min in" +
+                        " (attempt=$reconnectAttempt, subs=${link.subtitles.size}, audio=${schedule.language.ifBlank { "stream default" }})"
+                )
+                Log.i(
+                    TAG,
+                    "Series channel ${channel.name}: playing ${resolvedSlot.episode.videoId} at ${resolvedSlot.offsetMs / 60_000} min in" +
+                        " subs=${link.subtitles.size} langs=${link.subtitles.map { it.lang }}"
                 )
                 playResolved(
                     channel.copy(url = link.url, headers = link.headers),
@@ -1522,6 +1556,9 @@ class LiveTvPlaybackController @Inject constructor(
      * again could re-select the same episode at its tail and immediately end again.
      */
     private fun advanceSeriesFromActive(series: LiveChannel) {
+        com.nuvio.tv.livetv.model.LiveTvLoadReport.add(
+            "Series channel ${series.name}: advancing past slot starting $activeSeriesSlotStartMs"
+        )
         val schedule = activeSeriesSchedule
         val anchor = activeSeriesSlotStartMs
         val targetMs = if (schedule != null && anchor > 0L) {

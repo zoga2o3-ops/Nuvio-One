@@ -396,6 +396,9 @@ class LiveTvRepository @Inject constructor(
         // (see SeriesChannels.playlistIdFor), shared by legacy and aggregate channels alike.
         val scheduleKey = SeriesChannels.playlistIdFor(seriesId)
         SeriesChannels.writeSchedule(seriesScheduleFile(scheduleKey), schedule)
+        LIVE_REPORT.add(
+            "Series channel \"$name\" created: ${schedule.episodes.size} episodes, language=${schedule.language.ifBlank { "unknown" }}"
+        )
         // Every custom series channel lives in the one "Nuvio One 24/7" playlist.
         val entry = SeriesChannels.Entry(
             seriesId = seriesId,
@@ -4361,9 +4364,15 @@ class LiveTvRepository @Inject constructor(
                 var schedule = SeriesChannels.readSchedule(scheduleFile)
                 if (schedule == null) {
                     schedule = SeriesChannels.fetchSchedule(metaRepository, entry.type, entry.seriesId, entry.anchorMs)
-                    if (schedule != null) SeriesChannels.writeSchedule(scheduleFile, schedule)
+                    if (schedule != null) {
+                        SeriesChannels.writeSchedule(scheduleFile, schedule)
+                        LIVE_REPORT.add("Series channel \"${entry.name}\": episode schedule fetched and saved (${schedule.episodes.size} episodes)")
+                    }
                 }
-                if (schedule == null) continue
+                if (schedule == null) {
+                    LIVE_REPORT.add("Series channel \"${entry.name}\": no episode schedule yet; will retry on the next update")
+                    continue
+                }
                 if (entry.anchorMs > 0L && schedule.anchorMs != entry.anchorMs) {
                     schedule = schedule.copy(anchorMs = entry.anchorMs)
                     SeriesChannels.writeSchedule(scheduleFile, schedule)
