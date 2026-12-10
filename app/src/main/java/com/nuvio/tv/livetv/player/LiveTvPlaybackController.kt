@@ -1487,7 +1487,7 @@ class LiveTvPlaybackController @Inject constructor(
                 Log.i(
                     TAG,
                     "Series channel ${channel.name}: playing ${resolvedSlot.episode.videoId} at ${resolvedSlot.offsetMs / 60_000} min in" +
-                        " subs=${link.subtitles.size} langs=${link.subtitles.map { it.lang }}"
+                        " quality=${link.qualityScore} subs=${link.subtitles.size} langs=${link.subtitles.map { it.lang }}"
                 )
                 playResolved(
                     channel.copy(url = link.url, headers = link.headers),

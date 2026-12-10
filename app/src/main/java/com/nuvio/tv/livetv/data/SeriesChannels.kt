@@ -310,6 +310,7 @@ object SeriesChannels {
             "SeriesChannels",
             "pick ${channel.name} ${episode.videoId}: ${links.size} link(s), chosen subs=" +
                 (links.firstOrNull()?.subtitles?.size ?: -1) +
+                " quality=${links.firstOrNull()?.qualityScore}" +
                 " host=" + runCatching { java.net.URL(links.firstOrNull()?.url).host }.getOrNull()
         )
         if (links.isEmpty()) {
@@ -347,8 +348,14 @@ object SeriesChannels {
         // Streams carrying subtitles first (stable): the Subtitles menu should have something
         // to choose wherever the add-ons offer it, without changing which quality wins otherwise.
         // (With the preference off, plain order and no subtitle-driven debrid resolving.)
-        val direct = streams.mapNotNull { it.toLink() }.distinctBy { it.url }
-            .let { if (preferSubtitled) it.sortedByDescending { link -> link.subtitles.isNotEmpty() } else it }
+        // Always prefer 1080p (see resolutionScore); with the subtitle preference on, a stream
+        // carrying subtitles wins over a plainer 1080p one.
+        val byQuality = compareByDescending<Link> { it.qualityScore }
+        val comparator = if (preferSubtitled) {
+            compareByDescending<Link> { it.subtitles.isNotEmpty() }.then(byQuality)
+        } else byQuality
+        val direct = streams.mapNotNull { it.toLink(episode.durationMs) }.distinctBy { it.url }
+            .sortedWith(comparator)
         val needAttempts = direct.size <= attempt
         val needSubs = preferSubtitled && direct.none { it.subtitles.isNotEmpty() }
         if (debridResolver == null || (!needAttempts && !needSubs)) return direct
@@ -361,11 +368,11 @@ object SeriesChannels {
         for (stream in streams) {
             if (resolves >= MAX_DEBRID_RESOLVES) break
             if (!needAttempts && needSubs && resolves >= 3) break
-            if (stream.toLink() != null) continue
+            if (stream.toLink(episode.durationMs) != null) continue
             if (!debridResolver.shouldResolveToPlayableStream(stream)) continue
             resolves++
             val link = (debridResolver.resolveToPlayableStream(stream, episode.season, episode.episode)
-                as? DirectDebridPlayableResult.Success)?.stream?.let { it.toLink() } ?: continue
+                as? DirectDebridPlayableResult.Success)?.stream?.let { it.toLink(episode.durationMs) } ?: continue
             if (seen.add(link.url)) {
                 resolved += link
                 Log.i(
@@ -376,7 +383,8 @@ object SeriesChannels {
                 if (needSubs && link.subtitles.isNotEmpty()) break
             }
         }
-        return if (needSubs && resolved.isNotEmpty()) resolved + direct else direct + resolved
+        val orderedResolved = resolved.sortedWith(comparator)
+        return if (needSubs && resolved.isNotEmpty()) orderedResolved + direct else direct + orderedResolved
     }
 
     /** The series' original language from TMDB (by IMDb id), normalized, or null. */
@@ -416,7 +424,7 @@ object SeriesChannels {
         val cached = streamRepository.getCachedStreamsFromAllAddons(
             type, episode.videoId, episode.season, episode.episode
         )
-        if (cached != null && directLinks(cached).isNotEmpty()) return cached
+        if (cached != null && directLinks(cached, episode.durationMs).isNotEmpty()) return cached
         var latest: List<AddonStreams> = emptyList()
         try {
             withTimeout(STREAM_WAIT_MS) {
@@ -434,14 +442,68 @@ object SeriesChannels {
         return latest
     }
 
-    fun directLinks(groups: List<AddonStreams>): List<Link> =
-        groups.flatMap { it.streams }.mapNotNull { it.toLink() }.distinctBy { it.url }
+    fun directLinks(groups: List<AddonStreams>, durationMs: Long = 0L): List<Link> =
+        groups.flatMap { it.streams }.mapNotNull { it.toLink(durationMs) }.distinctBy { it.url }
 
-    private fun Stream.toLink(): Link? {
+    private fun Stream.toLink(durationMs: Long = 0L): Link? {
         val link = getStreamUrl()?.takeIf { it.startsWith("http://") || it.startsWith("https://") } ?: return null
         val headers = behaviorHints?.proxyHeaders?.request ?: emptyMap()
         val subs = subtitles.filter { it.url.startsWith("http://") || it.url.startsWith("https://") }
-        return Link(link, headers, subs)
+        return Link(link, headers, subs, resolutionScore(name, title, description, behaviorHints?.videoSize, durationMs))
+    }
+
+    @Volatile private var device4kCache: Boolean? = null
+
+    /** Whether this device has a hardware decoder that actually supports 3840x2160 (HEVC or AVC). */
+    fun deviceCanDo4k(): Boolean {
+        device4kCache?.let { return it }
+        val ok = runCatching {
+            val list = android.media.MediaCodecList(android.media.MediaCodecList.REGULAR_CODECS)
+            list.codecInfos.any { info ->
+                !info.isEncoder && info.supportedTypes.any { type ->
+                    (type.equals("video/hevc", true) || type.equals("video/avc", true)) &&
+                        runCatching {
+                            val vc = info.getCapabilitiesForType(type).videoCapabilities ?: return@runCatching false
+                            vc.supportedWidths.upper >= 3840 && vc.supportedHeights.upper >= 2160
+                        }.getOrDefault(false)
+                }
+            }
+        }.getOrDefault(false)
+        device4kCache = ok
+        Log.i("SeriesChannels", "device 4K decode supported: $ok")
+        return ok
+    }
+
+    /**
+     * How welcome a stream's resolution is here: a sane 4K file first when the device can
+     * actually decode 4K, then 1080p, 720p, unknown, SD — and an oversized/over-bitrate 4K
+     * (or any 4K on a box without a 4K decoder) below 720p, since those are the files that
+     * stutter or fail alongside the playout clock. Unknown size/bitrate counts as sane.
+     */
+    private fun resolutionScore(
+        name: String?,
+        title: String?,
+        description: String?,
+        videoSize: Long?,
+        durationMs: Long
+    ): Int {
+        val text = listOfNotNull(name, title, description).joinToString(" ").lowercase()
+        val is4k = Regex("""\b2160p\b""").containsMatchIn(text) || Regex("""\b4k\b""").containsMatchIn(text) ||
+            Regex("""\buhd\b""").containsMatchIn(text)
+        if (is4k) {
+            val sizeOk = videoSize == null || videoSize <= 0L || videoSize <= 8_000_000_000L
+            val bitrateOk = if (videoSize != null && videoSize > 0L && durationMs > 0L) {
+                videoSize * 8.0 / (durationMs / 1000.0) / 1_000_000.0 <= 25.0
+            } else true
+            return if (deviceCanDo4k() && sizeOk && bitrateOk) 110 else 40
+        }
+        return when {
+            Regex("""\b1080p\b""").containsMatchIn(text) || Regex("""\bfhd\b""").containsMatchIn(text) ||
+                text.contains("full hd") -> 100
+            Regex("""\b720p\b""").containsMatchIn(text) -> 60
+            Regex("""\b480p\b""").containsMatchIn(text) || Regex("""\bsd\b""").containsMatchIn(text) -> 30
+            else -> 50
+        }
     }
 
     fun failureMessage(e: Throwable, channel: LiveChannel): String =
@@ -454,7 +516,9 @@ object SeriesChannels {
         val url: String,
         val headers: Map<String, String>,
         /** Subtitles the add-on offered with this stream (empty when it offered none). */
-        val subtitles: List<com.nuvio.tv.domain.model.Subtitle> = emptyList()
+        val subtitles: List<com.nuvio.tv.domain.model.Subtitle> = emptyList(),
+        /** Resolution welcome score (sane 4K highest on capable devices, else 1080p); see resolutionScore. */
+        val qualityScore: Int = 50
     )
 
     class SeriesLinkException(message: String) : IOException(message)
