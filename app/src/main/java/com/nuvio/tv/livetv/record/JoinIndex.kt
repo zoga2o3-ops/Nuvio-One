@@ -3,6 +3,7 @@ package com.nuvio.tv.livetv.record
 import java.io.File
 import java.io.FileOutputStream
 import java.io.RandomAccessFile
+import java.net.URLEncoder
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -271,6 +272,14 @@ internal class JoinIndex private constructor(
         }
 
         /**
+         * A media name as a playlist segment line. Names carry spaces and dashes, and strict
+         * clients (mpv/libcurl) reject those raw in a segment URL; the recordings server
+         * URL-decodes the request path, so the encoded form still finds the file.
+         */
+        private fun encodeSegmentName(name: String): String =
+            URLEncoder.encode(name, "UTF-8").replace("+", "%20")
+
+        /**
          * The one-entry VOD playlist for a joined recording's file: the text written both on this
          * device and on a share, so a recording plays and seeks wherever it is kept.
          */
@@ -284,7 +293,7 @@ internal class JoinIndex private constructor(
                 appendLine("#EXT-X-TARGETDURATION:$target")
                 appendLine("#EXT-X-PLAYLIST-TYPE:VOD")
                 appendLine("#EXTINF:${String.format(java.util.Locale.US, "%.3f", seconds)},")
-                appendLine(mediaName)
+                appendLine(encodeSegmentName(mediaName))
                 appendLine("#EXT-X-ENDLIST")
             }
         }
@@ -344,7 +353,7 @@ internal class JoinIndex private constructor(
                     val file = byNo[piece.file] ?: continue
                     append("#EXTINF:${String.format(java.util.Locale.US, "%.3f", durationOf(piece))},\n")
                     append("#EXT-X-BYTERANGE:${piece.length}@${piece.offset}\n")
-                    append(file.path).append('\n')
+                    append(encodeSegmentName(file.path)).append('\n')
                 }
                 append("#EXT-X-ENDLIST\n")
             }
