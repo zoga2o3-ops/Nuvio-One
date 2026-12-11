@@ -682,9 +682,6 @@ internal fun PlayerRuntimeController.initializePlayer(
                         com.nuvio.tv.youtube.OneTubeStartupBufferPolicy.initialBufferMs(
                             NuvioExoPlayerPerformanceHelper.bufferForPlaybackMs
                         )
-                    } else null,
-                    maxTargetBufferMb = if (youtubeVod) {
-                        com.nuvio.tv.youtube.OneTubeStartupBufferPolicy.MAX_TARGET_BUFFER_MB
                     } else null
                 )
             } else if (playerSettings.bufferEngineEnabled) {
@@ -702,11 +699,6 @@ internal fun PlayerRuntimeController.initializePlayer(
                         .coerceAtLeast(MemoryBudget.MIN_BUFFER_MB)
                 }
                 val budgetBytes = budgetMbEffective.toLong() * 1024L * 1024L
-                // OneTube segments are fetched near the playhead; cap the byte budget so the
-                // loader cannot race far ahead on high-bitrate representations.
-                val effectiveBudgetBytes = if (youtubeVod) {
-                    com.nuvio.tv.youtube.OneTubeStartupBufferPolicy.targetBufferBytes(budgetBytes)
-                } else budgetBytes
                 if (youtubeVod) {
                     Log.i(PlayerRuntimeController.TAG, "OneTube VOD startup buffer=$initialBufferMs ms (configured=${bufferSettings.bufferForPlaybackMs} ms)")
                 }
@@ -736,10 +728,7 @@ internal fun PlayerRuntimeController.initializePlayer(
                 NuvioExoPlayerPerformanceHelper.liveAllocator = allocator
                 BitrateAwareLoadControl(
                     minBufferMs = bufferSettings.minBufferMs,
-                    maxBufferMs = if (youtubeVod) {
-                        com.nuvio.tv.youtube.OneTubeStartupBufferPolicy.maxBufferMs(bufferSettings.maxBufferMs)
-                            .coerceAtLeast(bufferSettings.minBufferMs)
-                    } else bufferSettings.maxBufferMs,
+                    maxBufferMs = bufferSettings.maxBufferMs,
                     bufferForPlaybackMs = initialBufferMs,
                     bufferForPlaybackAfterRebufferMs = bufferSettings.bufferForPlaybackAfterRebufferMs,
                     // Allow buffering past the byte budget until the minimum time threshold is
@@ -749,7 +738,7 @@ internal fun PlayerRuntimeController.initializePlayer(
                     prioritizeTimeOverSizeThresholds = true,
                     backBufferDurationMs = backBufferMsAtBuild,
                     retainBackBufferFromKeyframe = true,
-                    budgetBytes = effectiveBudgetBytes,
+                    budgetBytes = budgetBytes,
                     allocator = allocator
                 ).also { currentBitrateAwareLoadControl = it }
             } else {
@@ -761,31 +750,9 @@ internal fun PlayerRuntimeController.initializePlayer(
                     "BUFFER_GATE: engine=exo-stock master=off; DefaultLoadControl " +
                             "(1.5s back buffer, no VOD cache) host=${diagnosticHost}"
                 )
-                if (youtubeVod) {
-                    // OneTube segments must be fetched near the playhead; the stock 50s window
-                    // preloads far ahead of playback on high-bitrate representations.
-                    Log.i(
-                        PlayerRuntimeController.TAG,
-                        "OneTube VOD stock buffer capped: maxBufferMs=${com.nuvio.tv.youtube.OneTubeStartupBufferPolicy.MAX_BUFFER_MS} " +
-                                "targetBytes=${com.nuvio.tv.youtube.OneTubeStartupBufferPolicy.MAX_TARGET_BUFFER_BYTES}"
-                    )
-                    DefaultLoadControl.Builder()
-                        .setBufferDurationsMs(
-                            DefaultLoadControl.DEFAULT_MIN_BUFFER_MS,
-                            com.nuvio.tv.youtube.OneTubeStartupBufferPolicy.MAX_BUFFER_MS,
-                            com.nuvio.tv.youtube.OneTubeStartupBufferPolicy.initialBufferMs(
-                                DefaultLoadControl.DEFAULT_BUFFER_FOR_PLAYBACK_MS
-                            ),
-                            DefaultLoadControl.DEFAULT_BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS
-                        )
-                        .setTargetBufferBytes(com.nuvio.tv.youtube.OneTubeStartupBufferPolicy.MAX_TARGET_BUFFER_BYTES)
-                        .setBackBuffer(1_500, /* retainBackBufferFromKeyframe = */ true)
-                        .build()
-                } else {
-                    DefaultLoadControl.Builder()
-                        .setBackBuffer(1_500, /* retainBackBufferFromKeyframe = */ true)
-                        .build()
-                }
+                DefaultLoadControl.Builder()
+                    .setBackBuffer(1_500, /* retainBackBufferFromKeyframe = */ true)
+                    .build()
             }
             _loadControl = loadControl
             playbackBufferMemoryGuard?.detach()
@@ -1908,14 +1875,6 @@ internal fun PlayerRuntimeController.initializePlayer(
                         val responseCode = (error.cause as? androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException)?.responseCode
                         if (responseCode == 416 && !hasRetriedCurrentStreamAfter416) {
                             retryCurrentStreamFromStartAfter416()
-                            return
-                        }
-
-                        // OneTube links rejected by googlevideo (403) are renewed once with fresh
-                        // links instead of failing playback outright.
-                        if (youtubeVod &&
-                            tryRenewYouTubeStreamAfter403(error, userPausedManually, detailedError)
-                        ) {
                             return
                         }
 

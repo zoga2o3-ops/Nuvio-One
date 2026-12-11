@@ -275,12 +275,10 @@ object NuvioExoPlayerPerformanceHelper {
         context: Context? = null,
         chunkOverheadMb: Int = 0,
         bufferForPlaybackMsOverride: Int? = null,
-        maxTargetBufferMb: Int? = null,
     ): DefaultLoadControl {
         return if (enabled) {
             val effectiveTargetBufferMb = (targetBufferSizeMb - chunkOverheadMb)
                 .coerceAtLeast(MemoryBudget.MIN_BUFFER_MB)
-                .let { if (maxTargetBufferMb != null) it.coerceAtMost(maxTargetBufferMb) else it }
             val targetBufferBytes = (effectiveTargetBufferMb.toLong() * 1024L * 1024L)
                 .coerceAtMost(Int.MAX_VALUE.toLong())
                 .toInt()
@@ -313,21 +311,6 @@ object NuvioExoPlayerPerformanceHelper {
                 budgetBytes = targetBufferBytes.toLong(),
                 allocator = allocator,
             )
-        } else if (maxTargetBufferMb != null) {
-            // Caller asked for capped buffering (OneTube VOD); keep requests near the playhead.
-            DefaultLoadControl.Builder()
-                .setTargetBufferBytes(
-                    com.nuvio.tv.youtube.OneTubeStartupBufferPolicy.targetBufferBytes(
-                        maxTargetBufferMb.toLong() * 1024L * 1024L
-                    ).toInt()
-                )
-                .setBufferDurationsMs(
-                    DefaultLoadControl.DEFAULT_MIN_BUFFER_MS,
-                    com.nuvio.tv.youtube.OneTubeStartupBufferPolicy.MAX_BUFFER_MS,
-                    DefaultLoadControl.DEFAULT_BUFFER_FOR_PLAYBACK_MS,
-                    5_000
-                )
-                .build()
         } else {
             DefaultLoadControl.Builder()
                 .setTargetBufferBytes(100 * 1024 * 1024)

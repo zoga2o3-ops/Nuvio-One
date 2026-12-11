@@ -1037,7 +1037,6 @@ internal fun PlayerRuntimeController.switchToSourceStream(
 
     // Reset stream-state error flags for the new stream.
     hasRetriedCurrentStreamAfter416 = false
-    hasRenewedYouTubeStreamAfter403 = false
     resetErrorRetryState()
     hasRetriedCurrentStreamAfterUnexpectedNpe = false
     hasRetriedCurrentStreamAfterMediaPeriodHolderCrash = false
@@ -1190,7 +1189,6 @@ private fun PlayerRuntimeController.switchToTorrentSourceStream(
     resetLoadingOverlayForNewStream()
     releasePlayer(flushPlaybackState = false)
     hasRetriedCurrentStreamAfter416 = false
-    hasRenewedYouTubeStreamAfter403 = false
     errorRetryCount = 0
     subtitleDisabledByPersistedPreference = false
     subtitleAddonRestoredByPersistedPreference = false
@@ -1812,7 +1810,6 @@ internal fun PlayerRuntimeController.switchToEpisodeStream(
     subtitleAddonRestoredByPersistedPreference = false
     pendingRestoredAddonSubtitle = null
     hasRetriedCurrentStreamAfter416 = false
-    hasRenewedYouTubeStreamAfter403 = false
     resetErrorRetryState()
     currentVideoId = targetVideoId
     currentSeason = targetVideo?.season ?: _uiState.value.episodeStreamsSeason ?: currentSeason
@@ -1940,7 +1937,6 @@ private fun PlayerRuntimeController.switchToEpisodeStreamCommon(
     pendingRestoredAddonSubtitle = null
     // Reset stream-state error flags for the new stream.
     hasRetriedCurrentStreamAfter416 = false
-    hasRenewedYouTubeStreamAfter403 = false
     hasRetriedCurrentStreamAfterUnexpectedNpe = false
     hasRetriedCurrentStreamAfterMediaPeriodHolderCrash = false
 
