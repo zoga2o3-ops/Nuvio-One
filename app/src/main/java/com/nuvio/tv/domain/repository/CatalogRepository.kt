@@ -16,8 +16,6 @@ interface CatalogRepository {
         skipStep: Int = 100,
         extraArgs: Map<String, String> = emptyMap(),
         supportsSkip: Boolean = false,
-        posterScreen: com.nuvio.tv.core.poster.CustomPosterScreen = com.nuvio.tv.core.poster.CustomPosterScreen.HOME,
-        /** Skips the disk cache (a manual refresh should always hit the add-on). */
-        forceRefresh: Boolean = false
+        posterScreen: com.nuvio.tv.core.poster.CustomPosterScreen = com.nuvio.tv.core.poster.CustomPosterScreen.HOME
     ): Flow<NetworkResult<CatalogRow>>
 }
