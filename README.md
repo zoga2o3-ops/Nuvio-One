@@ -11,11 +11,11 @@
 [![Mobile version: Nuvio One M](https://img.shields.io/badge/mobile-Nuvio%20One%20M-3DDC84?style=for-the-badge&logo=android&logoColor=white)](https://github.com/zoga2o3-ops/Nuvio-One-M)
 [![Desktop version: Nuvio One Desktop](https://img.shields.io/badge/desktop-Nuvio%20One%20Desktop-0078D4?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/zoga2o3-ops/Nuvio-One-Desktop)
 [![License](https://img.shields.io/badge/license-GPL--3.0-blue?style=for-the-badge)](LICENSE)
-<a href="https://ko-fi.com/zoga2o3"><img src="https://img.shields.io/badge/Ko--fi-Support%20the%20project-FF5E5B?style=for-the-badge&logo=ko-fi&logoColor=white" alt="Support the project on Ko-fi" /></a>
+<a href="https://ko-fi.com/zoga2o3"><img src="https://img.shields.io/badge/Ko--fi-Support%20the%20project-FF5E5B?style=for-the-badge&logo=no-fi&logoColor=white" alt="Support the project on Ko-fi" /></a>
 
 [What is it](#what-is-it) · [OneTube (YouTube)](#onetube-youtube-built-in) · [Music](#music) · [Live TV, Sports and Calendar](#live-tv-sports-and-calendar) · [VPN](#vpn) · [Media servers](#media-servers) · [Install](#installation) · [Setup](#getting-started) · [Remote controls](CONTROLS.md) · [Bugs](#reporting-bugs-and-asking-for-features) · [Support](#support-the-project) · [Credits](#credits)
 
-**Downloader codes:** `arm64-v8a` **6978434** · `armeabi-v7a` **6211963** · `universal` **4137716**
+**Downloader codes:** `arm64-v8a` **1560644** · `armeabi-v7a` **4050542** · `universal` **8753474**
 
 </div>
 
