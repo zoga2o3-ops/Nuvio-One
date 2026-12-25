@@ -15,7 +15,7 @@
 
 [What is it](#what-is-it) · [OneTube (YouTube)](#onetube-youtube-built-in) · [Music](#music) · [Live TV, Sports and Calendar](#live-tv-sports-and-calendar) · [VPN](#vpn) · [Media servers](#media-servers) · [Install](#installation) · [Setup](#getting-started) · [Remote controls](CONTROLS.md) · [Bugs](#reporting-bugs-and-asking-for-features) · [Support](#support-the-project) · [Credits](#credits)
 
-**Downloader codes:** `arm64-v8a` **1560644** · `armeabi-v7a` **4050542** · `universal` **8753474**
+**Downloader codes:** `arm64-v8a` **6751754** · `armeabi-v7a` **9890831** · `universal` **4099384**
 
 </div>
 
