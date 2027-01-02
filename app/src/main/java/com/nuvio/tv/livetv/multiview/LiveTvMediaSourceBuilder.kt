@@ -11,6 +11,8 @@ import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.TransferListener
+import androidx.media3.datasource.okhttp.OkHttpDataSource
+import com.nuvio.vpn.android.VpnHttpClient
 import androidx.media3.exoplayer.hls.DefaultHlsExtractorFactory
 import androidx.media3.exoplayer.hls.HlsExtractorFactory
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
@@ -35,6 +37,12 @@ import com.nuvio.tv.livetv.sports.probe.SportsProbeHlsPlaylistParserFactory
 import com.nuvio.tv.livetv.stalker.StalkerMediaPolicy
 
 private const val PROBE_PROGRESSIVE_CHECK_INTERVAL_BYTES = 64 * 1024
+
+internal class DrmConfigurationException(
+    val scheme: String,
+    message: String,
+    cause: Throwable? = null
+) : IllegalStateException(message, cause)
 
 @OptIn(UnstableApi::class)
 private object ProbeLoadErrorHandlingPolicy : DefaultLoadErrorHandlingPolicy(0) {
@@ -105,8 +113,7 @@ internal class LiveTvMediaSourceBuilder(
             require(!strictDrm || MultiviewSourcePolicy.supportsDrmScheme(protection.scheme)) {
                 "This DRM scheme is unavailable in Multiview"
             }
-            buildDrmMediaSource(url, headers, isLive, protection, subtitles)?.let { return it }
-            check(!strictDrm) { "Protected stream could not be prepared" }
+            return buildDrmMediaSource(url, headers, isLive, protection, subtitles)
         }
         val item = buildMediaItem(url, isLive, subtitles)
         // A stream read in one go (not HLS or DASH pieces): its connection is closed once done
@@ -229,84 +236,78 @@ internal class LiveTvMediaSourceBuilder(
         isLive: Boolean,
         drm: com.nuvio.tv.livetv.model.DrmInfo,
         subtitles: List<MediaItem.SubtitleConfiguration> = emptyList()
-    ): androidx.media3.exoplayer.source.MediaSource? = runCatching {
-        val drmUserAgent = userAgentOf(headers)
-        val drmRequestHeaders = withoutUserAgent(headers)
-        val http = httpFactoryWithFallback(drmUserAgent, drmRequestHeaders, drmRequestHeaders)
+    ): androidx.media3.exoplayer.source.MediaSource {
+        val streamUserAgent = userAgentOf(headers)
+        val streamHeaders = withoutUserAgent(headers)
+        val channelCookieJar = PerChannelCookieJar()
+        val channelOkHttp = VpnHttpClient.wrap(
+            LiveDns.client.newBuilder()
+                .cookieJar(channelCookieJar)
+                .build()
+        )
+        val http = OkHttpDataSource.Factory(channelOkHttp)
+            .setUserAgent(streamUserAgent)
+            .setDefaultRequestProperties(streamHeaders)
+
         val itemBuilder = buildMediaItem(url, isLive, subtitles).buildUpon()
-        if (drm.manifestType == "mpd" || url.lowercase().contains(".mpd")) itemBuilder.setMimeType(MimeTypes.APPLICATION_MPD)
-        if (drm.manifestType == "hls") itemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
-        if (drm.manifestType == null && forcedMime == null && isLive && '.' !in url.substringBefore('?').substringAfterLast('/') &&
+        val urlPath = url.substringBefore('?').lowercase()
+        if (drm.isDashManifest || urlPath.endsWith(".mpd")) itemBuilder.setMimeType(MimeTypes.APPLICATION_MPD)
+        if (drm.manifestType?.trim()?.lowercase() == "hls") itemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
+        if (drm.manifestType == null && forcedMime == null && isLive && '.' !in urlPath.substringAfterLast('/') &&
             !com.nuvio.tv.livetv.player.LiveStreamFormats.isHls(url)
         ) {
             // Nothing says what it is: protected channels are nearly always MPEG-DASH.
             itemBuilder.setMimeType(MimeTypes.APPLICATION_MPD)
         }
-        // Single-channel defaults remain unchanged; strict multiview accepts supported aliases only.
-        val scheme = if (strictDrm) drm.scheme.trim().lowercase() else drm.scheme
-        val uuid = when (scheme) {
-            "widevine" -> androidx.media3.common.C.WIDEVINE_UUID
-            "playready" -> androidx.media3.common.C.PLAYREADY_UUID
-            else -> androidx.media3.common.C.CLEARKEY_UUID
+
+        val scheme = drm.normalizedScheme
+        val uuid = when {
+            drm.isWidevine -> C.WIDEVINE_UUID
+            drm.isPlayReady -> C.PLAYREADY_UUID
+            drm.isClearKey -> C.CLEARKEY_UUID
+            else -> throw DrmConfigurationException(scheme, "Unsupported DRM scheme: ${drm.scheme}")
         }
         val factory = DefaultMediaSourceFactory(http)
         val license = drm.license.trim()
-        if (scheme == "clearkey" && !license.startsWith("http", ignoreCase = true)) {
-            // Keys in the playlist: answer license requests locally with them, whatever the stream
-            // itself says about its protection (many only name Widevine, or no key id at all).
-            val pairs = clearKeyPairs(license)
-            if (pairs != null) {
-                factory.setDrmSessionManagerProvider { com.nuvio.tv.ui.screens.player.ClearKeyDrmSessionManager(pairs) }
-                return@runCatching factory.createMediaSource(itemBuilder.build())
-            }
-            val keySet = clearKeyJson(license) ?: return@runCatching null
-            factory.setDrmSessionManagerProvider {
-                androidx.media3.exoplayer.drm.DefaultDrmSessionManager.Builder()
-                    .setUuidAndExoMediaDrmProvider(androidx.media3.common.C.CLEARKEY_UUID, androidx.media3.exoplayer.drm.FrameworkMediaDrm.DEFAULT_PROVIDER)
-                    .setMultiSession(false)
-                    .build(androidx.media3.exoplayer.drm.LocalMediaDrmCallback(keySet.toByteArray(Charsets.UTF_8)))
-            }
-            itemBuilder.setDrmConfiguration(MediaItem.DrmConfiguration.Builder(androidx.media3.common.C.CLEARKEY_UUID).build())
+        if (drm.isInlineClearKey) {
+            val clearKeyManager = com.nuvio.tv.ui.screens.player.ClearKeyDrmSessionManager.fromInlineLicense(license)
+                ?: throw DrmConfigurationException(scheme, "Invalid inline ClearKey license")
+            factory.setDrmSessionManagerProvider { clearKeyManager }
+            itemBuilder.setDrmConfiguration(MediaItem.DrmConfiguration.Builder(C.CLEARKEY_UUID).build())
         } else {
+            if (!license.startsWith("http://", ignoreCase = true) && !license.startsWith("https://", ignoreCase = true)) {
+                throw DrmConfigurationException(scheme, "Invalid ${drm.displayLabel} license URL")
+            }
             require(!requireHttpSources || MultiviewSourcePolicy.allows(license)) {
                 "This DRM license format is unavailable in Multiview"
             }
-            // License requests go out with the same User-Agent / Referer as the stream (like
-            // TiviMate and Kodi), plus any license headers from the playlist. Without them many
-            // license servers refuse the request.
+            // Forward only User-Agent, Referer, Origin from stream headers plus explicit licenseHeaders,
+            // so stream Authorization/Cookie headers do not leak to third-party license hosts.
             val licenseHeaders = MultiviewSourcePolicy.licenseHeaders(
-                headers, drm.licenseHeaders, caseInsensitiveOverrides = strictDrm,
+                headers, drm.licenseHeaders, caseInsensitiveOverrides = true,
             )
-            val licenseHeadersNoUa = licenseHeaders.filterKeys { !it.equals("User-Agent", true) }
-            val licenseUserAgent = licenseHeaders.entries.firstOrNull { it.key.equals("User-Agent", true) }
-                ?.value?.trim()?.takeIf { it.isNotEmpty() } ?: LiveTvRepository.DEFAULT_UA
-            val explicitLicenseUa = drm.licenseHeaders.keys.any { it.equals("User-Agent", true) }
-            // The User-Agent belongs on the data source factory (so the fallback agent can
-            // replace it when a host rejects the browser one), not in the request headers,
-            // where it would override the fallback. An explicit license User-Agent is kept.
-            val licenseRequestHeaders = if (strictDrm || !explicitLicenseUa) licenseHeadersNoUa else licenseHeaders
-            // Factory defaults are merged into license requests by Media3. A separate strict
-            // factory prevents the stream's Authorization/Cookie from leaking to a license host.
-            val rawLicenseHttp = if (strictDrm) {
-                httpFactoryWithFallback(licenseUserAgent, licenseHeadersNoUa, licenseHeadersNoUa)
-            } else http
-            // License servers that answer 307 to a signed URL (as c.mjh.nz does for the NZ
-            // channels) break DefaultHttpDataSource, which won't follow a POST redirect; the
-            // wrapper replays the license POST to the redirect target (307/308 only).
+            val licenseHeadersNoUa = licenseHeaders.filterKeys { !it.equals("User-Agent", ignoreCase = true) }
+            val licenseUserAgent = licenseHeaders.entries.firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }
+                ?.value?.trim()?.takeIf { it.isNotEmpty() } ?: streamUserAgent
+            val rawLicenseHttp = OkHttpDataSource.Factory(channelOkHttp)
+                .setUserAgent(licenseUserAgent)
+                .setDefaultRequestProperties(licenseHeadersNoUa)
             val licenseHttp = RedirectFollowingHttpDataSourceFactory(rawLicenseHttp)
             factory.setDrmSessionManagerProvider(
-                androidx.media3.exoplayer.drm.DefaultDrmSessionManagerProvider().apply { setDrmHttpDataSourceFactory(licenseHttp) }
+                androidx.media3.exoplayer.drm.DefaultDrmSessionManagerProvider().apply {
+                    setDrmHttpDataSourceFactory(licenseHttp)
+                }
             )
             itemBuilder.setDrmConfiguration(
                 MediaItem.DrmConfiguration.Builder(uuid)
                     .setLicenseUri(license)
-                    .setLicenseRequestHeaders(licenseRequestHeaders)
+                    .setLicenseRequestHeaders(licenseHeaders)
                     .setMultiSession(true)
                     .build()
             )
         }
-        factory.createMediaSource(itemBuilder.build())
-    }.getOrNull()
+        return factory.createMediaSource(itemBuilder.build())
+    }
 
     /** The playlist's keys as "kid:key" pairs in hex, or null when they aren't written in a known way. */
     internal fun clearKeyPairs(license: String): String? {

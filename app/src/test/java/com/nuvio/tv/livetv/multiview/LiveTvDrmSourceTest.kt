@@ -3,9 +3,13 @@ package com.nuvio.tv.livetv.multiview
 import android.app.Application
 import androidx.media3.common.C
 import androidx.media3.common.util.Util
+import com.nuvio.tv.livetv.data.DrmSecretBox
 import com.nuvio.tv.livetv.model.DrmInfo
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -31,6 +35,29 @@ class LiveTvDrmSourceTest {
         assertEquals(C.CONTENT_TYPE_DASH, typeOf("https://stream.test/live/channel1?token=a.b", null))
         assertEquals(C.CONTENT_TYPE_HLS, typeOf("https://stream.test/live/channel1.m3u8", null))
         assertEquals(C.CONTENT_TYPE_HLS, typeOf("https://stream.test/live/channel1", "hls"))
+    }
+
+    @Test
+    fun invalidDrmConfigThrowsDrmConfigurationException() {
+        assertThrows(DrmConfigurationException::class.java) {
+            LiveTvMediaSourceBuilder(drm = DrmInfo("clearkey", "not-valid-keys"))
+                .build("https://stream.test/live/channel1.mpd", emptyMap(), isLive = true)
+        }
+        assertThrows(DrmConfigurationException::class.java) {
+            LiveTvMediaSourceBuilder(drm = DrmInfo("widevine", "ftp://license.test/wv"))
+                .build("https://stream.test/live/channel1.mpd", emptyMap(), isLive = true)
+        }
+    }
+
+    @Test
+    fun redactSensitiveMasksKeysHeadersAndQueryParams() {
+        val raw = "https://stream.test/live.mpd?token=secret123&kid=$kid&license_key=abc\nAuthorization: Bearer xyz\n$kid:$key"
+        val redacted = DrmSecretBox.redactSensitive(raw)
+        assertFalse(redacted.contains("secret123"))
+        assertFalse(redacted.contains(kid))
+        assertFalse(redacted.contains(key))
+        assertFalse(redacted.contains("Bearer xyz"))
+        assertTrue(redacted.contains("***:***"))
     }
 
     private fun typeOf(url: String, manifest: String?): Int {

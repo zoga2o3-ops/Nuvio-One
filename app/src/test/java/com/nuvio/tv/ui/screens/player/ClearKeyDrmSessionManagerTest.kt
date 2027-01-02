@@ -1,6 +1,8 @@
 package com.nuvio.tv.ui.screens.player
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Test
 
 class ClearKeyDrmSessionManagerTest {
@@ -14,5 +16,25 @@ class ClearKeyDrmSessionManagerTest {
                 "\"type\":\"temporary\"}",
             ClearKeyDrmSessionManager.licenseResponse(listOf(kid to key))
         )
+    }
+
+    @Test
+    fun `parseInlineLicense supports hyphenated hex, base64url, and JWK JSON and rejects malformed`() {
+        val hexParsed = ClearKeyDrmSessionManager.parseInlineLicense(
+            "e4cce742-1f28-43fe-9491-5343372ba185:a55effc1-eb5c-cf1a-f1c4-f09abbb1cd39"
+        )
+        assertNotNull(hexParsed)
+        assertEquals(1, hexParsed!!.second.size)
+
+        val jwkParsed = ClearKeyDrmSessionManager.parseInlineLicense(
+            """{"keys":[{"kty":"oct","kid":"5MznQh8oQ_6UkVNDNyuhhQ","k":"pV7_wetczxrxxPCau7HNOQ"}]}"""
+        )
+        assertNotNull(jwkParsed)
+        assertEquals(hexParsed.first, jwkParsed!!.first)
+
+        assertNull(ClearKeyDrmSessionManager.parseInlineLicense(""))
+        assertNull(ClearKeyDrmSessionManager.parseInlineLicense("not-a-valid-key"))
+        assertNull(ClearKeyDrmSessionManager.parseInlineLicense("""{"keys":[]}"""))
+        assertNull(ClearKeyDrmSessionManager.fromInlineLicense("deadbeef:cafe"))
     }
 }

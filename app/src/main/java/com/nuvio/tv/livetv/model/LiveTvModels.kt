@@ -515,7 +515,28 @@ data class DrmInfo(
     val licenseHeaders: Map<String, String> = emptyMap(),
     /** "mpd", "hls"… when the playlist says what kind of stream it is. */
     val manifestType: String? = null
-)
+) {
+    val normalizedScheme: String get() = scheme.trim().lowercase()
+    val isClearKey: Boolean get() = normalizedScheme == "clearkey"
+    val isWidevine: Boolean get() = normalizedScheme == "widevine"
+    val isPlayReady: Boolean get() = normalizedScheme == "playready"
+    val isInlineClearKey: Boolean
+        get() {
+            if (!isClearKey) return false
+            val trimmed = license.trim()
+            return !trimmed.startsWith("http://", ignoreCase = true) &&
+                !trimmed.startsWith("https://", ignoreCase = true)
+        }
+    val isDashManifest: Boolean
+        get() = manifestType?.trim()?.lowercase() in setOf("mpd", "dash")
+    val displayLabel: String
+        get() = when (normalizedScheme) {
+            "clearkey" -> "ClearKey"
+            "widevine" -> "Widevine"
+            "playready" -> "PlayReady"
+            else -> scheme.trim().ifEmpty { "DRM" }
+        }
+}
 
 /** A guide display entry derived from a named event slot. Never written to the EPG store. */
 enum class ChannelNameSchedule { KNOWN_END, ESTIMATED_END }

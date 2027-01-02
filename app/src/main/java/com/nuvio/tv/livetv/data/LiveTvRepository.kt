@@ -4699,7 +4699,8 @@ class LiveTvRepository @Inject constructor(
                             while (!usedKeys.add(key)) { key = "$baseKey#${n++}" }
                             val number = e.chno ?: counter
                             counter = maxOf(counter, number) + 1
-                            val headers = if (playlistAgent.isNotBlank() && "User-Agent" !in e.headers) {
+                            val hasCustomUa = e.headers.keys.any { it.equals("User-Agent", ignoreCase = true) }
+                            val headers = if (playlistAgent.isNotBlank() && !hasCustomUa) {
                                 if (e.headers.isEmpty()) agentOnly else e.headers + ("User-Agent" to playlistAgent)
                             } else e.headers
                             out += LiveChannel(

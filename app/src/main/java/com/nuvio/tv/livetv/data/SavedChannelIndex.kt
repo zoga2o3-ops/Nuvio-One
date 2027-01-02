@@ -162,7 +162,7 @@ internal object SavedChannelIndex {
     }.getOrNull()
 }
 
-internal const val CHANNELS_CACHE_VERSION = 10
+internal const val CHANNELS_CACHE_VERSION = 11
 
 /** Both the sequential reader and the indexed reader decode exactly the same channel records. */
 internal fun readSavedChannel(input: DataInput, strings: Array<String>, version: Int): LiveChannel {
@@ -186,9 +186,20 @@ internal fun readSavedChannel(input: DataInput, strings: Array<String>, version:
     val catchup = if (input.readBoolean()) CatchupInfo(shared(), opt(), input.readInt(), input.readDouble()) else null
     val drm = if (input.readBoolean()) {
         val scheme = shared()
-        val license = input.readUTF()
-        val lh = HashMap<String, String>().apply { repeat(input.readInt()) { put(input.readUTF(), input.readUTF()) } }
-        DrmInfo(scheme, license, lh, opt())
+        val rawLicense = input.readUTF()
+        val rawHeaderCount = input.readInt()
+        val rawHeaders = HashMap<String, String>().apply { repeat(rawHeaderCount) { put(input.readUTF(), input.readUTF()) } }
+        val manifestType = opt()
+        val decryptedLicense = DrmSecretBox.decrypt(rawLicense)
+        val decryptedHeaders = HashMap<String, String>(rawHeaders.size).apply {
+            for ((k, v) in rawHeaders) {
+                val decoded = DrmSecretBox.decrypt(v) ?: return@apply
+                put(k, decoded)
+            }
+        }
+        if (decryptedLicense != null && decryptedHeaders.size == rawHeaders.size) {
+            DrmInfo(scheme, decryptedLicense, decryptedHeaders, manifestType)
+        } else null
     } else null
     val tvgShift = input.readInt()
     val stalkerRef = if (version >= 9) opt()?.let(StalkerStreamRef::decode) else null
@@ -216,8 +227,8 @@ internal fun writeSavedChannel(out: DataOutputStream, c: LiveChannel, index: Map
     c.catchup?.let { cu -> out.writeInt(index.getValue(cu.type)); opt(cu.source); out.writeInt(cu.days); out.writeDouble(cu.correctionHours) }
     out.writeBoolean(c.drm != null)
     c.drm?.let { d ->
-        out.writeInt(index.getValue(d.scheme)); out.writeUTF(d.license)
-        out.writeInt(d.licenseHeaders.size); d.licenseHeaders.forEach { (k, v) -> out.writeUTF(k); out.writeUTF(v) }
+        out.writeInt(index.getValue(d.scheme)); out.writeUTF(DrmSecretBox.encrypt(d.license))
+        out.writeInt(d.licenseHeaders.size); d.licenseHeaders.forEach { (k, v) -> out.writeUTF(k); out.writeUTF(DrmSecretBox.encrypt(v)) }
         opt(d.manifestType)
     }
     out.writeInt(c.tvgShiftMinutes)
