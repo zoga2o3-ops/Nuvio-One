@@ -2549,9 +2549,19 @@ class LiveTvPlaybackController @Inject constructor(
         // file first could fail on a recording joined into one file (its pieces aren't there).
         if (sourceLater) return
         archiveStartPending = catchupTitle != null
-        p.setMediaSource(buildMediaSource(url, channel.headers, isLive = catchupTitle == null && !finite, subtitles = subtitles))
-        p.prepare()
-        p.playWhenReady = true
+        try {
+            p.setMediaSource(buildMediaSource(url, channel.headers, isLive = catchupTitle == null && !finite, subtitles = subtitles))
+            p.prepare()
+            p.playWhenReady = true
+        } catch (drmError: com.nuvio.tv.livetv.multiview.DrmConfigurationException) {
+            val label = channel.drm?.displayLabel ?: "DRM"
+            val message = "$label protection could not be configured"
+            com.nuvio.tv.livetv.model.LiveTvLoadReport.add(
+                "Channel ${channel.name} DRM error ($label): " +
+                    com.nuvio.tv.livetv.data.DrmSecretBox.redactSensitive(drmError.message.orEmpty())
+            )
+            _state.value = _state.value.copy(error = message, isBuffering = false)
+        }
     }
 
     /**
@@ -2694,8 +2704,11 @@ class LiveTvPlaybackController @Inject constructor(
             PlaybackException.ERROR_CODE_DRM_CONTENT_ERROR,
             PlaybackException.ERROR_CODE_DRM_DISALLOWED_OPERATION,
             PlaybackException.ERROR_CODE_DRM_DEVICE_REVOKED,
-            PlaybackException.ERROR_CODE_DRM_LICENSE_EXPIRED ->
-                "This channel is protected and couldn't be unlocked"
+            PlaybackException.ERROR_CODE_DRM_LICENSE_EXPIRED -> {
+                val label = currentChannel?.drm?.displayLabel
+                if (label != null) "This channel is protected ($label) and couldn't be unlocked"
+                else "This channel is protected and couldn't be unlocked"
+            }
             PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
             PlaybackException.ERROR_CODE_DECODER_QUERY_FAILED,
             PlaybackException.ERROR_CODE_DECODING_FAILED,
@@ -4540,11 +4553,14 @@ class LiveTvPlaybackController @Inject constructor(
     private fun isUnrecognizedFormat(error: PlaybackException): Boolean = LiveStreamFormats.isUnrecognizedFormat(error)
 
     /** A link for the start-up report, with the username and password hidden. */
-    private fun redact(url: String): String =
-        if (currentChannel?.stalkerRef != null || url.startsWith("stalker:")) "[Stalker stream]" else url.replace(Regex("""(/(?:timeshift|live|movie|series)/)[^/]+/[^/]+/"""), "$1***/***/")
+    private fun redact(url: String): String {
+        if (currentChannel?.stalkerRef != null || url.startsWith("stalker:")) return "[Stalker stream]"
+        val masked = url.replace(Regex("""(/(?:timeshift|live|movie|series)/)[^/]+/[^/]+/"""), "$1***/***/")
             .replace(Regex("""(username|password)=[^&]*"""), "$1=***")
             // Xtream links without "/live": http://host:port/user/pass/123.ts
             .replace(Regex("""^(https?://[^/]+)/(?!\*\*\*)[^/]+/[^/]+/(\d+(?:\.[A-Za-z0-9]+)?(?:\?.*)?)$"""), "$1/***/***/$2")
+        return com.nuvio.tv.livetv.data.DrmSecretBox.redactSensitive(masked)
+    }
 
     /**
      * A live channel needs a backup. Returns true when Live TV switched to another copy.
@@ -4672,10 +4688,11 @@ class LiveTvPlaybackController @Inject constructor(
                     .joinToString(" ← ")
             }.orEmpty()
             com.nuvio.tv.livetv.model.LiveTvLoadReport.add(
-                "Channel ${currentChannel?.name} failed (try $attempt): $reason" +
-                    (error?.let { " (${it.errorCodeName})" } ?: "") +
-                    (if (detail.isNotBlank()) " [$detail]" else "") +
-                    (currentUrl?.let { " · ${redact(it)}" } ?: "")
+                com.nuvio.tv.livetv.data.DrmSecretBox.redactSensitive(
+                    "Channel ${currentChannel?.name} failed (try $attempt): $reason" +
+                        (error?.let { " (${it.errorCodeName})" } ?: "") +
+                        (if (detail.isNotBlank()) " [$detail]" else "")
+                ) + (currentUrl?.let { " · ${redact(it)}" } ?: "")
             )
         }
         _state.value = _state.value.copy(error = reason, isBuffering = false, reconnectAttempt = attempt)
@@ -4708,10 +4725,22 @@ class LiveTvPlaybackController @Inject constructor(
             // buffering must be subject to the same stall timeout as the first attempt.
             startStallWatch()
             _state.value = _state.value.copy(error = null, isBuffering = true)
-            p.setMediaSource(buildMediaSource(url, ch.headers, isLive = _state.value.catchupTitle == null))
-            p.prepare()
-            if (resumeAt > 0) p.seekTo(resumeAt)
-            p.playWhenReady = true
+            try {
+                p.setMediaSource(buildMediaSource(url, ch.headers, isLive = _state.value.catchupTitle == null))
+                p.prepare()
+                if (resumeAt > 0) p.seekTo(resumeAt)
+                p.playWhenReady = true
+            } catch (drmError: com.nuvio.tv.livetv.multiview.DrmConfigurationException) {
+                val label = ch.drm?.displayLabel ?: "DRM"
+                com.nuvio.tv.livetv.model.LiveTvLoadReport.add(
+                    "Channel ${ch.name} DRM error ($label): " +
+                        com.nuvio.tv.livetv.data.DrmSecretBox.redactSensitive(drmError.message.orEmpty())
+                )
+                _state.value = _state.value.copy(
+                    error = "$label protection could not be configured",
+                    isBuffering = false
+                )
+            }
         }
     }
 

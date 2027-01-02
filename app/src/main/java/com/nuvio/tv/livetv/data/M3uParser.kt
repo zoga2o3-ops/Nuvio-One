@@ -181,7 +181,8 @@ object M3uParser {
         }
         // "url|Header=value&Header2=value|R{SSM}|" (Kodi): the URL, then optional headers.
         val parts = raw.split('|')
-        val license = parts.firstOrNull().orEmpty().trim()
+        val rawLicense = parts.firstOrNull().orEmpty().trim()
+        val license = if (scheme == "clearkey") decodeDataLicense(rawLicense) else rawLicense
         val headers = LinkedHashMap<String, String>()
         parts.getOrNull(1)?.takeIf { it.contains('=') }?.split('&')?.forEach { h ->
             val k = h.substringBefore('=').trim()
@@ -193,22 +194,39 @@ object M3uParser {
             if (k.isNotEmpty()) headers[normalizeHeader(k)] =
                 decodeHeaderValue(h.substringAfter('=', ""))
         }
-        if (license.isBlank() && scheme != "clearkey") return null
+        if (license.isBlank()) return null
         return com.nuvio.tv.livetv.model.DrmInfo(
             scheme = scheme,
             license = if (scheme == "clearkey") {
-                // Key ids can be in a JSON blob (which may itself contain no pipes) or kid:key pairs;
-                // anything after a pipe is license headers, already parsed above.
-                clearKeyLicense(if (raw.trimStart().startsWith("{")) raw.trim() else license)
+                // Key ids can be in a JSON blob or kid:key pairs; anything after a pipe is
+                // license headers, already parsed above.
+                clearKeyLicense(license)
             } else license,
             licenseHeaders = headers,
             manifestType = manifestType(props)
         )
     }
 
+    /** Decodes legacy `data:` URIs (e.g. `data:application/json;base64,...`) used for ClearKey `license_key`. */
+    private fun decodeDataLicense(raw: String): String {
+        if (!raw.startsWith("data:", ignoreCase = true)) return raw
+        val comma = raw.indexOf(',')
+        if (comma < 0) return ""
+        val meta = raw.substring(5, comma)
+        val payload = raw.substring(comma + 1).trim()
+        if (payload.isEmpty()) return ""
+        return if (meta.contains(";base64", ignoreCase = true)) {
+            runCatching {
+                String(android.util.Base64.decode(payload, android.util.Base64.DEFAULT), Charsets.UTF_8).trim()
+            }.getOrDefault("")
+        } else {
+            decodeHeaderValue(payload).trim()
+        }
+    }
+
     /** "mpd" or "hls", from manifest_type or the older mimetype line. */
     private fun manifestType(props: Map<String, String>): String? =
-        props["manifest_type"]?.takeIf { it.isNotBlank() }?.lowercase()
+        props["manifest_type"]?.trim()?.lowercase()?.ifEmpty { null }
             ?: (props["mimetype"] ?: props["mime_type"])?.lowercase()?.let { mime ->
                 when {
                     "dash" in mime -> "mpd"
